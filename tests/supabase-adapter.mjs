@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import {readFileSync} from 'node:fs';
 import {makeDB,makeBucket} from '../src/supabase-adapter.mjs';
 import {createWorker} from '../src/worker.mjs';
 import {makeArchiveCodec} from '../src/attachment-transfer.mjs';
@@ -160,7 +161,8 @@ const corrupt=new Uint8Array(raw.slice(0));corrupt[corrupt.length-1]^=1;
 await assert.rejects(codec.unpack(corrupt.buffer,pass),/Clave incorrecta/);
 const page=await call('/restaurar-adjuntos','token-owner');assert.equal(page.status,200);
 const html=await page.text();assert.match(html,/Recuperar adjuntos históricos/);assert.match(html,/Recuperación directa \(sin favoritos\)/);assert.match(html,/Restaurar archivos identificados/);
-const transferScript=html.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[1];
+assert.match(html,/script src="\/attachment-recovery-ui.js\?v=4"/);
+const transferScript=readFileSync(new URL('../dist/client/attachment-recovery-ui.js',import.meta.url),'utf8');
 const nodes=new Map();const getNode=id=>{if(!nodes.has(id))nodes.set(id,{addEventListener(){}});return nodes.get(id)};
 vm.runInNewContext(transferScript,{TextEncoder,TextDecoder,URLSearchParams,document:{getElementById:getNode},fetch:async()=>j({total:0,present:0,missing:0})});
 const href=getNode('bookmarklet').href;assert(href.startsWith('javascript:'));
@@ -198,6 +200,26 @@ const restoredState=JSON.parse(priorBody);
 restoredState.records.push({id:'historical',attachment:{id:historicalId,name:'fictional.pdf',type:'application/pdf'}});
 row={...row,body:JSON.stringify(restoredState)};const stateBefore=row.body;
 const target='/api/migration-attachments/'+historicalId;
+// Native HTML has the download link and an upload form even without executing any script.
+const rendered=await (await call('/restaurar-adjuntos','token-owner')).text();
+assert(rendered.includes('https://casa-renara-administracion.fabled-swift-0604.chatgpt.site/api/attachment/'+historicalId+'?download=1'));
+assert.match(rendered,/Descargar original/);
+assert(rendered.includes('/api/migration-attachments/form/'+historicalId));
+assert.match(rendered,/enctype="multipart\/form-data"/);
+const nativePath='/api/migration-attachments/form/'+historicalId;
+const nativeForm=(bytes=pdf,filename=historicalId+'.pdf',confirmed=false)=>{
+ const f=new FormData();f.append('file',new Blob([bytes],{type:'application/pdf'}),filename);if(confirmed)f.append('confirmed','yes');return f;
+};
+assert.equal((await call(nativePath,'token-care',{origin:'https://renara.example.test'},'POST',nativeForm())).status,403);
+assert.equal((await call(nativePath,'token-owner',{origin:'https://evil.example.test'},'POST',nativeForm())).status,403);
+assert.match((await call(nativePath,'token-owner',{origin:'https://renara.example.test'},'POST',nativeForm(pdf,'other.pdf'))).headers.get('location'),/resultado=filename$/);
+const nativeResponse=await call(nativePath,'token-owner',{origin:'https://renara.example.test'},'POST',nativeForm());
+assert.equal(nativeResponse.status,303);assert.match(nativeResponse.headers.get('location'),/resultado=restored$/);
+assert.match((await call(nativePath,'token-owner',{origin:'https://renara.example.test'},'POST',nativeForm(pdfOther))).headers.get('location'),/resultado=conflict$/);
+assert.deepEqual([...new Uint8Array(await new Response((await bucket.get('attachment/'+historicalId)).body).arrayBuffer())],[...pdf]);
+assert.equal(row.body,stateBefore);assert.equal(row.rev,priorRevision);
+await bucket.delete('attachment/'+historicalId); // fictitious test object only
+
 const headers=async bytes=>({origin:'https://renara.example.test','content-type':'application/pdf','x-renara-sha256':await codec.hash(bytes)});
 assert.equal((await call('/api/migration-attachments/'+missingId,'token-owner',await headers(pdf),'POST',pdf)).status,404);
 assert.equal((await call(target,'token-care',await headers(pdf),'POST',pdf)).status,403);
