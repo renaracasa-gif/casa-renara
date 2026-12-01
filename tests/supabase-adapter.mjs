@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {makeDB,makeBucket} from '../src/supabase-adapter.mjs';
 import {createWorker} from '../src/worker.mjs';
+import {makeArchiveCodec} from '../src/attachment-transfer.mjs';
 const env={SUPABASE_URL:'https://project.example.test',SUPABASE_SERVICE_ROLE_KEY:'test-key',SUPABASE_PUBLISHABLE_KEY:'test-public',RENARA_ADMIN_EMAIL:'owner@example.test',ASSETS:{fetch:async()=>new Response('asset')}};
 let row={id:1,rev:5,body:JSON.stringify({records:[{id:'private-test',amount:20}],staff:[],residents:[],shifts:[],charges:[],seq:1,operations:{access:[{email:'care@example.test',name:'Test care',role:'Personal de farmacia',active:true}]}})};
 const j=(v,status=200)=>Response.json(v,{status});
@@ -50,7 +51,7 @@ async function transport(input,init={}){
  }
  if(u.pathname.startsWith('/storage/v1/object/')){
   const prefix='/storage/v1/object/',key=decodeURIComponent(u.pathname.slice(prefix.length).replace(/^authenticated\//,'').replace(/^renara-documents\/?/,''));
-  if(method==='POST'){objects.set(key,{body:init.body,contentType:h.get('content-type')});return j({});}
+  if(method==='POST'){if(h.get('x-upsert')!=='true'&&objects.has(key))return j({error:'Asset Already Exists'},400);objects.set(key,{body:init.body,contentType:h.get('content-type')});return j({});}
   if(method==='GET'){const o=objects.get(key);return o?new Response(o.body,{headers:{'content-type':o.contentType}}):j({},404);}
   if(method==='DELETE'){for(const k of JSON.parse(init.body).prefixes)objects.delete(k);return j([]);}
  }
@@ -127,5 +128,47 @@ assert.equal(inviteResponse.status,303);assert.equal(inviteResponse.headers.get(
 const invalidLink=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({email:'',code:'',recovery_token:'invalid-token'}));assert.equal(invalidLink.status,400);
 assert.match(await (await call('/login?reset=1')).text(),/Contraseña actualizada/);
 assert.deepEqual(JSON.parse(row.body),original);
+// Isolated historical attachment migration: cryptographic validation, admin authorization,
+ // preservation of database state, and no overwrite even with different valid bytes.
+const codec=makeArchiveCodec();
+const historicalId='11111111-1111-4111-8111-111111111111',missingId='22222222-2222-4222-8222-222222222222';
+const pdf=new TextEncoder().encode('%PDF-1.5\nfictional document'),pdfOther=new TextEncoder().encode('%PDF-1.5\ndifferent fictional document');
+const pass='test-only passphrase';
+const backup=await codec.pack([{id:historicalId,bytes:pdf}],pass);
+const raw=await backup.arrayBuffer();
+assert.deepEqual([...((await codec.unpack(raw,pass))[0].bytes)],[...pdf]);
+await assert.rejects(codec.unpack(raw,'wrong test passphrase'),/Clave incorrecta/);
+const corrupt=new Uint8Array(raw.slice(0));corrupt[corrupt.length-1]^=1;
+await assert.rejects(codec.unpack(corrupt.buffer,pass),/Clave incorrecta/);
+const page=await call('/restaurar-adjuntos','token-owner');assert.equal(page.status,200);
+const html=await page.text();assert.match(html,/Recuperar adjuntos históricos/);
+const transferScript=html.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[1];
+const nodes=new Map();const getNode=id=>{if(!nodes.has(id))nodes.set(id,{addEventListener(){}});return nodes.get(id)};
+vm.runInNewContext(transferScript,{TextEncoder,TextDecoder,URLSearchParams,document:{getElementById:getNode},fetch:async()=>j({total:0,present:0,missing:0})});
+const href=getNode('bookmarklet').href;assert(href.startsWith('javascript:'));
+new vm.Script(decodeURIComponent(href.slice('javascript:'.length)));
+assert.equal((await call('/restaurar-adjuntos','token-care')).status,403);
+assert.equal((await call('/api/migration-attachments/status',null)).status,401);
+assert.equal((await call('/api/migration-attachments/status','token-care')).status,403);
+const priorBody=row.body,priorRevision=row.rev;
+const restoredState=JSON.parse(priorBody);
+restoredState.records.push({id:'historical',attachment:{id:historicalId,name:'fictional.pdf',type:'application/pdf'}});
+row={...row,body:JSON.stringify(restoredState)};const stateBefore=row.body;
+const target='/api/migration-attachments/'+historicalId;
+const headers=async bytes=>({origin:'https://renara.example.test','content-type':'application/pdf','x-renara-sha256':await codec.hash(bytes)});
+assert.equal((await call('/api/migration-attachments/'+missingId,'token-owner',await headers(pdf),'POST',pdf)).status,404);
+assert.equal((await call(target,'token-care',await headers(pdf),'POST',pdf)).status,403);
+assert.equal((await call(target,'token-owner',{...await headers(pdf),origin:'https://evil.example.test'},'POST',pdf)).status,403);
+assert.equal((await call(target,'token-owner',await headers(pdfOther),'POST',pdf)).status,400);
+assert.deepEqual(await (await call('/api/migration-attachments/status','token-owner')).json(),{total:1,present:0,missing:1});
+assert.deepEqual(await (await call(target,'token-owner',await headers(pdf),'POST',pdf)).json(),{status:'restored'});
+assert.deepEqual(await (await call(target,'token-owner',await headers(pdf),'POST',pdf)).json(),{status:'already'});
+const conflict=await call(target,'token-owner',await headers(pdfOther),'POST',pdfOther);
+assert.equal(conflict.status,409);assert.deepEqual(await conflict.json(),{status:'conflict'});
+assert.deepEqual([...new Uint8Array(await new Response((await bucket.get('attachment/'+historicalId)).body).arrayBuffer())],[...pdf]);
+assert.deepEqual(await (await call('/api/migration-attachments/status','token-owner')).json(),{total:1,present:1,missing:0});
+assert.equal(row.body,stateBefore);assert.equal(row.rev,priorRevision);
+row={...row,body:priorBody};
+console.log('PASS authenticated historical attachment migration: encryption, corruption rejection, authorization, no overwrite, identity mapping and verified checksum.');
 const oldRow=row;row=null;assert.equal((await call('/api/state','token-owner')).status,503);assert.equal(row,null);row=oldRow;
 console.log('PASS Supabase adapter: CAS, private object IO, token verification, rejected identity spoofing, role projection, CSRF, no automatic seed.');
