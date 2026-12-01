@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import worker from '../dist/server/index.js';
+let row={rev:0,body:JSON.stringify({records:[{id:'secret-payment',amount:999}],residents:[],staff:[],shifts:[],charges:[],cut:null,seq:1,operations:{access:[{email:'manager@example.test',role:'Encargada',active:true},{email:'care@example.test',role:'Personal de farmacia',active:true}],requests:[],menus:[],pharmacy:[],stockEvents:[],audit:[]}})};
+const DB={prepare(sql){let args=[];return{bind(...a){args=a;return this},async first(){return row},async run(){if(sql.startsWith('UPDATE')){if(row.rev!==args[1])return {meta:{changes:0}};row={rev:row.rev+1,body:args[0]};return {meta:{changes:1}}}return {meta:{changes:0}}}}}};
+const env={DB,RENARA_ADMIN_EMAIL:'owner@example.test',ASSETS:{fetch(){return new Response('asset')}}};
+const call=(email,path,method='GET',body)=>worker.fetch(new Request('https://renara.test'+path,{method,headers:{'oai-authenticated-user-id':'id-'+email,'oai-authenticated-user-email':email,origin:'https://renara.test','content-type':'application/json'},...(body?{body:JSON.stringify(body)}:{})}),env);
+for(const email of ['manager@example.test','care@example.test']){
+ for(const path of ['/api/state','/api/catalog','/api/archive','/api/original','/api/attachment/00000000-0000-0000-0000-000000000000','/api/ticket/00000000-0000-0000-0000-000000000000'])assert.equal((await call(email,path)).status,403,path);
+ assert.equal((await call(email,'/api/save','POST',{rev:0,action:'spend',data:{}})).status,403);
+ const html=await (await call(email,'/')).text();assert(html.includes('Portal operativo')&&!html.includes('app.js'));
+ const {state}=await (await call(email,'/api/ops/state')).json();assert(!('records' in state));assert(!('access' in state));
+}
+assert.equal((await call('unknown@example.test','/api/ops/state')).status,403);
+assert.equal((await call('manager@example.test','/api/ops/save','POST',{rev:0,action:'access',data:{requestId:'forged',email:'evil@example.test',role:'Encargada',active:true,name:'Evil'}})).status,400);
+assert.equal(row.rev,0);
+const ownerHtml=await (await call('owner@example.test','/')).text();assert(ownerHtml.includes('app.js')&&!ownerHtml.includes('Portal operativo'));
+assert.equal((await call('owner@example.test','/operaciones')).status,200);
+assert.equal((await call('owner@example.test','/api/ops/state')).status,200);
+console.log('PASS HTTP access: role-specific root, protected finance routes and all attachments, denied unauthorized writes; no accounting leak.');
+
+const asset={name:'Pelota de fisioterapia',category:'Fisioterapia',condition:'Bueno',quantity:2,location:'Sala',requestId:'asset-1',cost:27182};
+for(const email of ['manager@example.test','care@example.test']){
+ assert.equal((await call(email,'/api/ops/save','POST',{rev:0,action:'assetSave',data:asset})).status,400);
+}
+assert.equal(row.rev,0);
+const saved=await call('owner@example.test','/api/ops/save','POST',{rev:0,action:'assetSave',data:asset});assert.equal(saved.status,200);
+const {state:ownerState}=await (await call('owner@example.test','/api/ops/state')).json();
+assert.equal(ownerState.assets[0].name,asset.name);
+for(const email of ['manager@example.test','care@example.test']){
+ const result=await (await call(email,'/api/ops/state')).json();
+ assert(result.state.assets.some(a=>a.name===asset.name));
+ assert(!JSON.stringify(result.state.assets).includes('27182'));
+ assert.equal((await call(email,'/api/ops/save','POST',{rev:1,action:'assetArchive',data:{requestId:'forged-archive',id:ownerState.assets[0].id,reason:'Prueba'}})).status,400);
+}
+assert.equal(row.rev,1);assert.equal(JSON.parse(row.body).records[0].amount,999);
+console.log('PASS HTTP Fisioterapia visible to both roles, cost and archive restricted');
+
+// Document uploads and retrieval are protected independently of ordinary attachments.
+const blobs=new Map();
+env.BUCKET={async put(key,data,opts){blobs.set(key,{body:data,httpMetadata:opts.httpMetadata})},async get(key){return blobs.get(key)},async delete(key){blobs.delete(key)}};
+const original=JSON.parse(row.body);original.staff=[{name:'Colaboradora A',active:true},{name:'Colaboradora A',active:true},{name:'Colaborador B',active:false,archived:true}];row.body=JSON.stringify(original);
+const before=JSON.stringify({records:original.records,operations:original.operations,shifts:original.shifts});
+const owner='owner@example.test',requestId=crypto.randomUUID(),pdf='%PDF-1.4\n% documento de prueba\n%%EOF';
+const upload=(email,{index=0,name='Colaboradora A',revision=row.rev,type='INE',id=crypto.randomUUID(),bytes=pdf,filename='Identificación.pdf',contentType='application/pdf'}={})=>{
+ const f=new FormData();for(const [k,v] of Object.entries({index,name,rev:revision,type,requestId:id,note:'Adjunto de prueba'}))f.append(k,String(v));f.append('file',new Blob([bytes],{type:contentType}),filename);
+ return worker.fetch(new Request('https://renara.test/api/staff-documents',{method:'POST',headers:{'oai-authenticated-user-id':'id-'+email,'oai-authenticated-user-email':email,origin:'https://renara.test'},body:f}),env);
+};
+const startRev=row.rev;
+for(const email of ['manager@example.test','care@example.test','unknown@example.test'])assert.equal((await upload(email)).status,403);
+assert.equal((await upload(owner,{bytes:'<html>no es PDF</html>'})).status,400);
+assert.equal((await upload(owner,{type:'invalido'})).status,400);
+assert.equal((await upload(owner,{revision:-1})).status,409);
+assert.equal((await upload(owner,{name:'Otra ficha'})).status,400);
+assert.equal(row.rev,startRev);assert.equal(blobs.size,0);
+const res=await upload(owner,{id:requestId});assert.equal(res.status,200);const savedDoc=await res.json(),doc=savedDoc.state.staffDocuments[0],path='/api/staff-documents/'+doc.id;
+assert.equal(doc.profileId,savedDoc.state.staff[0].documentProfileId);assert.equal(doc.type,'INE');assert.equal(doc.filename,'Identificación.pdf');assert(!savedDoc.state.staff[1].documentProfileId);
+assert.equal(blobs.size,1);assert.equal(row.rev,startRev+1);
+assert.equal((await (await upload(owner,{id:requestId,revision:startRev})).json()).id,doc.id);assert.equal(blobs.size,1);assert.equal(row.rev,startRev+1);
+const read=await call(owner,path);assert.equal(read.status,200);assert.equal(await read.text(),pdf);assert.match(read.headers.get('cache-control'),/no-store/);assert.match(read.headers.get('content-disposition'),/^attachment; filename\*=/);assert.equal(read.headers.get('x-content-type-options'),'nosniff');
+assert.equal((await call(owner,'/api/attachment/'+doc.id)).status,404);
+for(const email of ['manager@example.test','care@example.test','unknown@example.test']){
+ assert.equal((await call(email,path)).status,403);
+ assert.equal((await call(email,path,'POST',{action:'archive',index:0,name:'Colaboradora A',rev:row.rev})).status,403);
+ const r=await call(email,'/api/ops/state');if(r.ok)assert(!JSON.stringify(await r.json()).includes(doc.filename));
+}
+assert.equal((await worker.fetch(new Request('https://renara.test'+path),env)).status,403);
+assert.equal((await call(owner,path,'POST',{action:'archive',index:1,name:'Colaboradora A',rev:row.rev})).status,400);
+assert.equal((await call(owner,path,'POST',{action:'archive',index:0,name:'Colaboradora A',rev:row.rev})).status,200);
+assert.equal(JSON.parse(row.body).staffDocuments[0].archived,true);
+assert.equal((await call(owner,path,'POST',{action:'restore',index:0,name:'Colaboradora A',rev:row.rev})).status,200);
+assert.equal(JSON.parse(row.body).staffDocuments[0].history.length,2);
+const second=await upload(owner,{index:1,type:'Contrato'});assert.equal(second.status,200);
+const former=await upload(owner,{index:2,name:'Colaborador B',type:'Renuncia'});assert.equal(former.status,200);
+let current=JSON.parse(row.body);
+assert.equal(new Set(current.staff.map(p=>p.documentProfileId)).size,3);
+current.staff[0].name='Colaboradora A corregida';current.staff[0].archived=true;current.staff[0].active=false;row.body=JSON.stringify(current);
+assert.equal((await call(owner,path)).status,200);
+assert.equal((await call(owner,path,'POST',{action:'archive',index:0,name:'Colaboradora A corregida',rev:row.rev})).status,200);
+current=JSON.parse(row.body);
+assert.equal(JSON.stringify({records:current.records,operations:current.operations,shifts:current.shifts}),before);
+console.log('PASS private staff documents: upload, isolated storage, safe download, attachment namespace and permissions, per-profile identity, retries, validation, archived employees and no financial mutation');
+
+// Initial authorized operational roles are materialized once from a server-side secret.
+// Deactivation and later changes are never overwritten by the bootstrap.
+const initialRev=row.rev;
+env.RENARA_INITIAL_OPERATORS_JSON=JSON.stringify({batch:'test-initial-operators',people:[{name:'Encargada de prueba',email:'new-manager@example.test',role:'Encargada'},{name:'Enfermero de prueba',email:'new-care@example.test',role:'Personal de farmacia'}]});
+assert.equal((await call('unrelated@example.test','/api/ops/state')).status,403);
+assert.equal(row.rev,initialRev);
+const setup=await call('new-manager@example.test','/api/ops/state');
+assert.equal(setup.status,200);assert.equal((await setup.json()).state.role,'Encargada');assert.equal(row.rev,initialRev+1);
+const newCare=await call('new-care@example.test','/api/ops/state');
+assert.equal(newCare.status,200);assert.equal((await newCare.json()).state.role,'Personal de farmacia');
+assert.equal(row.rev,initialRev+1);
+assert.equal((await call('new-manager@example.test','/api/state')).status,403);
+assert.equal((await call('new-care@example.test',path)).status,403);
+const provisioned=(await (await call(owner,'/api/ops/state')).json()).state.access.filter(a=>a.email.startsWith('new-'));
+assert.equal(provisioned.length,2);
+assert.equal((await call(owner,'/api/ops/save','POST',{rev:row.rev,action:'access',data:{requestId:'turn-off-provisioned',...provisioned[0],active:false}})).status,200);
+assert.equal((await call('new-manager@example.test','/api/ops/state')).status,403);
+assert.equal((await call('new-care@example.test','/api/ops/state')).status,200);
+assert.equal(JSON.parse(row.body).operations.access.filter(a=>a.email.startsWith('new-')).length,2);
+console.log('PASS one-time access provisioning, private roles, no duplicate accounts, other users denied, manual deactivation persists');
+
+// Both operational roles manage pharmacy stock without purchases, while scope and financial permissions remain enforced.
+let operationalState=JSON.parse(row.body);operationalState.residents=[{name:'Residente de prueba',active:true,fee:12345,phone:'confidencial'}];row.body=JSON.stringify(operationalState);
+const opSave=(email,action,data)=>call(email,'/api/ops/save','POST',{rev:row.rev,action,data:{requestId:crypto.randomUUID(),...data}});
+const med=await (await opSave(owner,'pharmacySave',{scope:'General',category:'Insumos de enfermería',name:'Gasas',unit:'piezas',minimum:2})).json();
+const stock={id:med.id,kind:'Entrada sin compra',quantity:4,at:'2026-11-22T08:00',reason:'Conteo'};
+assert.equal((await opSave('care@example.test','stock',stock)).status,200);
+assert.equal((await opSave('care@example.test','stock',{...stock,kind:'Entrada por compra',cost:100})).status,400);
+const lotId=JSON.parse(row.body).operations.pharmacy.find(x=>x.id===med.id).lots[0].id;
+assert.equal((await opSave('care@example.test','stock',{...stock,kind:'Salida',quantity:1,lotId})).status,200);
+assert.equal((await opSave('care@example.test','stock',{...stock,kind:'Conteo físico',quantity:2,lotId})).status,200);
+assert.equal((await opSave('manager@example.test','stock',stock)).status,200);
+const belong={scope:'Residente',resident:'Residente de prueba',name:'Cepillo dental',category:'Higiene personal',condition:'Bueno',location:'Cajón',quantity:1,unit:'Piezas'};
+const b=await opSave('care@example.test','assetSave',belong);assert.equal(b.status,200);const bid=(await b.json()).id;
+assert.equal((await opSave('manager@example.test','assetSave',{...belong,id:bid,quantity:0,condition:'Agotado',reason:'Conteo real'})).status,200);
+assert.equal((await opSave('care@example.test','assetSave',{...belong,id:bid,cost:4})).status,400);
+assert.equal((await opSave('care@example.test','assetSave',{scope:'Renara',name:'Equipo no autorizado',category:'Electrónica',condition:'Bueno',location:'Oficina',quantity:1})).status,400);
+const v=await (await call('care@example.test','/api/ops/state')).json();assert.equal(v.state.assets.find(x=>x.id===bid).condition,'Agotado');assert(!JSON.stringify(v.state).includes('12345'));assert(!JSON.stringify(v.state).includes('confidencial'));assert(!('staffDocuments' in v.state));
+console.log('PASS HTTP authorized pharmacy movements and belongings inventory, purchases and resident financial data protected');
+
+// Team-only access is separate from pharmacy and financial privileges.
+let sharedState=JSON.parse(row.body);
+sharedState.staff.push({name:'Operador prueba',active:true,rate:654321,daily:543210,payMode:'Por día o guardia'});
+sharedState.shifts.push({id:'shared-shift',person:'Operador prueba',date:'2026-12-15',slot:'Noche',status:'Programada',attendance:'Programada',amount:876543,dailyAmount:876543,calendarManaged:true,note:'NOTA PRIVADA'});
+sharedState.events=[{id:'e1',title:'Junta general',date:'2026-12-15',repeat:'Una vez',kind:'Fecha importante',note:'NOTA PRIVADA'}];
+row.body=JSON.stringify(sharedState);
+assert.equal((await opSave(owner,'access',{name:'Operador prueba',email:'team@example.test',role:'Colaborador',staffName:'Operador prueba',active:true})).status,200);
+const shared=await (await call('team@example.test','/api/ops/state?week=2026-12-15')).json();
+assert.equal(shared.state.role,'Colaborador');
+assert.equal(shared.state.team.me.person,'Operador prueba');
+assert.equal(shared.state.team.calendar.find(x=>x.date==='2026-12-15').night[0].person,'Operador prueba');
+assert.equal(shared.state.team.calendar.find(x=>x.date==='2026-12-15').events[0].title,'Junta general');
+for(const secret of ['654321','543210','876543','NOTA PRIVADA','Residente de prueba','Gasas'])assert(!JSON.stringify(shared.state).includes(secret),secret);
+assert.equal(shared.state.pharmacy.length,0);
+assert.equal((await call('team@example.test','/api/state')).status,403);
+assert.equal((await call('team@example.test','/api/staff-documents')).status,403);
+assert.equal((await opSave('team@example.test','stock',stock)).status,400);
+const sharedTask=await opSave('team@example.test','teamActivity',{date:'2026-12-15',title:'Actividad de prueba',status:'Pendiente'});assert.equal(sharedTask.status,200);
+const visibleTask=(await (await call('manager@example.test','/api/ops/state?week=2026-12-15')).json()).state.team.activities.find(x=>x.title==='Actividad de prueba');
+assert.equal(visibleTask.person,'Operador prueba');
+assert.equal(visibleTask.editable,false);
+assert.equal((await opSave('manager@example.test','teamActivity',{id:visibleTask.id,date:'2026-12-15',title:'Una edición no autorizada',status:'Completada'})).status,400);
+console.log('PASS HTTP team-only access, calendar projection and important dates, shared activity and private financial/clinical information');
+
+// Additional authorized people can be provisioned independently without resetting earlier accounts.
+const batchBefore=JSON.parse(row.body),beforeRecords=JSON.stringify(batchBefore.records);
+env.RENARA_OPERATORS_BATCH_002=JSON.stringify({batch:'test-second-operator',people:[{name:'Fisioterapeuta de prueba',email:'new-physio@example.test',position:'Fisioterapeuta',role:'Personal de farmacia'}]});
+const newPhysio=await call('new-physio@example.test','/api/ops/state');assert.equal(newPhysio.status,200);const physio=(await newPhysio.json()).state;assert.equal(physio.role,'Personal de farmacia');assert.equal(physio.team.me.position,'Fisioterapeuta');
+assert.equal((await call('new-manager@example.test','/api/ops/state')).status,403); // must not reactivate prior deactivated account
+assert.equal((await call('new-care@example.test','/api/ops/state')).status,200);
+assert.equal((await call('new-physio@example.test','/api/state')).status,403);
+assert.equal((await call('new-physio@example.test','/api/staff-documents')).status,403);
+assert.equal((await opSave('new-physio@example.test','stock',{...stock,kind:'Conteo físico',lotId,quantity:2})).status,200);
+const afterBatch=JSON.parse(row.body);assert.equal(afterBatch.operations.access.filter(a=>a.email==='new-physio@example.test').length,1);assert.equal(JSON.stringify(afterBatch.records),beforeRecords);
+assert.equal(afterBatch.operations.access.find(a=>a.email==='new-physio@example.test').position,'Fisioterapeuta');
+console.log('PASS independent additional provisioned access, same clinical permissions, professional title, previous access changes preserved');
+
+// Multiple pending access batches in a single release remain independent and
+// never expose administration or change financial history.
+const pendingBefore=JSON.stringify(JSON.parse(row.body).records);
+for(const [n,position] of [[3,'Pasante'],[4,'Enfermera']]){
+ env['RENARA_OPERATORS_BATCH_00'+n]=JSON.stringify({batch:'test-operator-'+n,people:[{name:'Personal prueba '+n,email:'operator'+n+'@example.test',position,role:'Personal de farmacia'}]});
+}
+for(const [n,position] of [[3,'Pasante'],[4,'Enfermera']]){
+ const email='operator'+n+'@example.test';
+ const result=await call(email,'/api/ops/state');assert.equal(result.status,200);
+ const state=(await result.json()).state;assert.equal(state.role,'Personal de farmacia');assert.equal(state.team.me.position,position);
+ assert.equal((await call(email,'/api/state')).status,403);assert.equal((await call(email,'/api/staff-documents')).status,403);
+}
+const pendingAfter=JSON.parse(row.body);assert.equal(JSON.stringify(pendingAfter.records),pendingBefore);
+assert.equal(pendingAfter.operations.access.filter(a=>/^operator[34]@example\.test$/.test(a.email)).length,2);
+console.log('PASS two simultaneous pending staff batches, correct roles and preserved accounting');

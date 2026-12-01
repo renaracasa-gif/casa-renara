@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict';
+import {makeDB,makeBucket} from '../src/supabase-adapter.mjs';
+import {createWorker} from '../src/worker.mjs';
+const env={SUPABASE_URL:'https://project.example.test',SUPABASE_SERVICE_ROLE_KEY:'test-key',SUPABASE_PUBLISHABLE_KEY:'test-public',RENARA_ADMIN_EMAIL:'owner@example.test',ASSETS:{fetch:async()=>new Response('asset')}};
+let row={id:1,rev:5,body:JSON.stringify({records:[{id:'private-test',amount:20}],staff:[],residents:[],shifts:[],charges:[],seq:1,operations:{access:[{email:'care@example.test',name:'Test care',role:'Personal de farmacia',active:true}]}})};
+const j=(v,status=200)=>Response.json(v,{status});
+const objects=new Map();
+let allRequests=[];
+async function transport(input,init={}){
+ const u=new URL(input);const method=init.method||'GET';const h=new Headers(init.headers);allRequests.push({path:u.pathname,method});
+ if(u.pathname==='/auth/v1/user'){
+  const token=h.get('authorization');
+  if(token==='Bearer token-owner')return j({id:'id-owner',email:'owner@example.test',email_confirmed_at:'2000-01-01'});
+  if(token==='Bearer token-care')return j({id:'id-care',email:'care@example.test',email_confirmed_at:'2000-01-01'});
+  if(token==='Bearer token-unknown')return j({id:'id-unknown',email:'unknown@example.test',email_confirmed_at:'2000-01-01'});
+  return j({error:'invalid'},401);
+ }
+ if(u.pathname==='/auth/v1/token'){
+  const d=JSON.parse(init.body);return d.email==='owner@example.test'&&d.password==='placeholder-password'?j({access_token:'token-owner',expires_in:3600}):j({},400);
+ }
+ assert.equal(h.get('apikey'),env.SUPABASE_SERVICE_ROLE_KEY);
+ assert.equal(h.get('authorization'),'Bearer '+env.SUPABASE_SERVICE_ROLE_KEY);
+ if(u.pathname==='/rest/v1/caja'){
+  assert.equal(u.searchParams.get('id'),'eq.1');
+  if(method==='GET')return j(row?[{rev:row.rev,body:row.body}]:[]);
+  if(method==='PATCH'){
+   if(!row||u.searchParams.get('rev')!=='eq.'+row.rev)return j([]);
+   const v=JSON.parse(init.body);assert.equal(v.rev,row.rev+1);row={...row,...v};return j([{rev:row.rev}]);
+  }
+ }
+ if(u.pathname.startsWith('/storage/v1/object/')){
+  const prefix='/storage/v1/object/',key=decodeURIComponent(u.pathname.slice(prefix.length).replace(/^authenticated\//,'').replace(/^renara-documents\/?/,''));
+  if(method==='POST'){objects.set(key,{body:init.body,contentType:h.get('content-type')});return j({});}
+  if(method==='GET'){const o=objects.get(key);return o?new Response(o.body,{headers:{'content-type':o.contentType}}):j({},404);}
+  if(method==='DELETE'){for(const k of JSON.parse(init.body).prefixes)objects.delete(k);return j([]);}
+ }
+ return j({},404);
+}
+const db=makeDB(env,transport),bucket=makeBucket(env,transport);
+assert.equal((await db.prepare('SELECT rev,body FROM caja WHERE id=1').first()).rev,5);
+assert.equal((await db.prepare('UPDATE caja SET rev=rev+1,body=? WHERE id=1 AND rev=?').bind(row.body,4).run()).meta.changes,0);
+assert.equal((await db.prepare('UPDATE caja SET rev=rev+1,body=? WHERE id=1 AND rev=?').bind(row.body,5).run()).meta.changes,1);
+await assert.rejects(db.prepare('DROP TABLE caja').run(),/no permitida/);
+const bytes=new Uint8Array([1,2,3]);await bucket.put('staff-document/test',bytes,{httpMetadata:{contentType:'application/pdf'}});
+const obj=await bucket.get('staff-document/test');assert.equal(obj.httpMetadata.contentType,'application/pdf');assert.deepEqual([...new Uint8Array(await new Response(obj.body).arrayBuffer())],[1,2,3]);
+await bucket.delete('staff-document/test');assert.equal(await bucket.get('staff-document/test'),null);
+await assert.rejects(bucket.get('../forbidden'),/inválida/);
+const worker=createWorker({transport});
+const call=(path,token,extra={},method='GET',body)=>worker.fetch(new Request('https://renara.example.test'+path,{method,headers:{...extra,...(token?{cookie:'__Host-renara_session='+token}:{})},body}),env);
+assert.equal((await call('/')).status,303);
+assert.equal((await call('/api/state',null,{'oai-authenticated-user-id':'forged','oai-authenticated-user-email':'owner@example.test'})).status,401);
+assert.equal((await call('/api/state','token-care',{'oai-authenticated-user-id':'forged','oai-authenticated-user-email':'owner@example.test'})).status,403);
+assert.equal((await call('/api/state','token-unknown')).status,403);
+const original=JSON.parse(row.body);
+const owner=await call('/api/state','token-owner');assert.equal(owner.status,200);assert.deepEqual((await owner.json()).state.records,original.records);
+const care=await call('/api/ops/state','token-care');assert.equal(care.status,200);const projected=await care.json();assert(!('records' in projected.state));assert(!JSON.stringify(projected).includes('private-test'));
+const invalid=await call('/auth/login',null,{'origin':'https://evil.example.test'},'POST',new URLSearchParams({email:'owner@example.test',password:'placeholder-password'}));assert.equal(invalid.status,403);
+const login=await call('/auth/login',null,{'origin':'https://renara.example.test'},'POST',new URLSearchParams({email:'owner@example.test',password:'placeholder-password'}));assert.equal(login.status,303);assert.match(login.headers.get('set-cookie'),/HttpOnly; SameSite=Strict/);assert.equal(login.headers.get('location'),'/');
+assert.equal((await call('/auth/logout','token-owner',{'origin':'https://renara.example.test'},'POST')).headers.get('set-cookie').includes('Max-Age=0'),true);
+const oldRow=row;row=null;assert.equal((await call('/api/state','token-owner')).status,503);assert.equal(row,null);row=oldRow;
+console.log('PASS Supabase adapter: CAS, private object IO, token verification, rejected identity spoofing, role projection, CSRF, no automatic seed.');

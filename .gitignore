@@ -1,0 +1,22 @@
+# Environment and backups
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.node_modules/
+node_modules/
+.wrangler/
+private/
+backups/
+*.sql.bak
+*.zip
+*.sqlite*
+src/seed.json
+src/archive.json
+src/opening.json
+src/compras.json
+src/original.pdf
+.openai/
+dist/server/

@@ -1,0 +1,14 @@
+{
+  "name": "casa-renara",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "python3 build.py",
+    "test": "node tests/residents.cjs && node tests/receipts.cjs && node tests/form-reset.cjs && node tests/payroll-submit.cjs && node tests/payroll-pdf.cjs && node tests/shopping.cjs && node tests/operations-http.mjs && node tests/supabase-adapter.mjs",
+    "dev": "npm run build && wrangler dev",
+    "deploy": "npm run build && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,45 @@
+.roster-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}.roster-grid>strong{text-align:center}.roster-cell{display:flex;flex-direction:column;align-items:stretch;text-align:left;gap:5px;min-height:90px;padding:9px;min-width:0;background:#fff}.roster-cell.weekend{background:#edf3f8}.roster-cell.holiday{border-color:#cdb28a}.roster-cell .finance{font-size:14px;overflow-wrap:anywhere;padding:4px}.roster-cell small{display:block;font-size:12px;line-height:1.35}.roster-card{border:1px solid #d4ded7;border-radius:14px;background:#f8faf8;padding:16px;margin-bottom:12px}.roster-card h3{margin:0}.roster-card label{display:block;margin:12px 0}.roster-card .row{flex-wrap:wrap}.roster-card.removed{background:#f6efef}.roster-popup{max-width:560px;max-height:85dvh;width:calc(100% - 24px);overflow-y:auto;box-sizing:border-box}.roster-popup::backdrop{background:#152d244d}.rule-days{display:flex;flex-wrap:wrap;gap:12px}.rule-days label{display:flex;align-items:center;gap:8px}.rule-days input{width:auto}.roster-card button,.roster-popup button{min-height:44px}#modal{max-height:90dvh;overflow-y:auto}details>summary{cursor:pointer;padding:14px;font-size:16px}@media(max-width:600px){.roster-grid{gap:3px}.roster-cell{padding:5px;gap:3px}.roster-cell .finance{font-size:12px;padding:3px 2px}.roster-cell small{font-size:11px}.roster-card{padding:12px}.roster-popup .fields{grid-template-columns:1fr}}
+.mobileRosterCount{display:none}@media(max-width:600px){.mobileRosterCount{display:block;font-size:16px}.mobileRosterCount small{font-size:12px}.roster-cell>.finance{display:none}.roster-cell{min-height:85px}.roster-grid>strong{font-size:14px}.roster-cell>.muted{display:none}}
+.roster-cell.day-unpaid{background:#f8e2e2;border-color:#e8baba}.roster-cell.day-partial{background:#fff1cb;border-color:#e2cd8a}.roster-cell.day-paid{background:#dfeee3;border-color:#afd1b8}.roster-cell.day-neutral{background:#f0f2f2}.roster-cell.weekend>b{text-decoration:underline;text-decoration-color:#6688aa;text-decoration-thickness:3px;text-underline-offset:4px}.roster-cell.holiday{box-shadow:inset 0 0 0 2px #cdb28a}.day-payment-label{font-size:12px;line-height:1.3}@media(max-width:600px){.day-payment-label{font-size:11px;overflow-wrap:anywhere}}
+
+/* Unified payroll workspace */
+.payroll-nav{display:flex;gap:6px;flex-wrap:wrap;border-bottom:1px solid #e4e7e2;padding:4px 0 10px;margin-bottom:16px}
+.payroll-nav button{border:1px solid #d8dfd7;background:#fff;padding:10px 14px;border-radius:8px;font-weight:600;color:#43564a}
+.payroll-nav button.selected{background:#245d48;color:#fff;border-color:#245d48}
+.payroll-hero{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:12px 0 20px}
+.payroll-hero small{color:#687a6f;font-size:11px;letter-spacing:1px;font-weight:700}
+.payroll-hero h2{margin:4px 0;font-size:25px}
+.payroll-hero>span{font-size:13px;color:#617267;border:1px solid #dce5dc;border-radius:8px;padding:7px 10px}
+.payroll-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin-bottom:18px}
+.payroll-callout{display:block;padding:12px 15px;border-radius:9px;border:1px solid #cddfd1;background:#f0f7f1;color:#254637;margin:8px 0 14px}
+.payroll-callout p{margin:5px 0}
+.payroll-toolbar,.roster-toolbar,.roster-card-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.roster-card-heading{margin-bottom:10px}
+.roster-card .attendance-select{width:100%;min-height:44px;font-size:16px;margin:4px 0 8px}
+
+.roster-amount{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0;color:#496154}
+.roster-amount label{max-width:200px}
+.payroll-summary{display:grid;padding:16px 18px;background:#edf7f0;color:#19452f;border:1px solid #cce1d2;border-radius:10px;margin-bottom:14px;gap:4px}
+.payroll-summary strong{font-size:30px;font-variant-numeric:tabular-nums}
+.payroll-summary span,.payroll-summary small{font-size:13px;color:#4c6c56}
+.roster-card.removed{opacity:.65}
+@media(max-width:620px){.payroll-nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.payroll-nav button{font-size:12px;padding:9px 5px}.payroll-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.payroll-hero h2{font-size:20px}.payroll-toolbar{align-items:stretch}}
+
+.profile-rule-days{margin:12px 0;padding:10px 12px;border:1px solid #cddfd1;border-radius:8px;display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
+.profile-rule-days legend{font-weight:600;padding:0 5px}
+.profile-rule-days label{display:flex;align-items:center;gap:5px;font-size:14px}
+#staffFixedDays[hidden]{display:none}
+
+/* The action stays available for explaining blocked payrolls, not for bypassing validation. */
+.payroll-payment-status{padding:12px 14px;border-radius:10px;margin:0;font-weight:600;line-height:1.4}.payroll-payment-status.payment-warning{background:#fbf1d7;color:#735315;border:1px solid #e8d3a3}.payroll-payment-status.payment-ready{background:#eaf4ed;color:#27543c;border:1px solid #d2e4d6}#v4Ack label{display:flex;align-items:flex-start;gap:12px;margin:0}#v4Ack input[type=checkbox]{width:22px;height:22px;flex-shrink:0;margin:2px 0 0}#save:disabled{opacity:.58;cursor:not-allowed}#save{user-select:none}
+
+/* Private employee documents, displayed inside the existing profile modal. */
+#staffDocSection{margin:0;min-width:0;padding:16px;background:#f5f8f3;border:1px solid #dce4d8;border-radius:12px}
+#staffDocSection h3{margin:0 0 4px}#staffDocSection summary{font-weight:600;cursor:pointer;padding:10px 0}
+.staff-doc-fields{display:grid;gap:12px;padding:10px 0}
+.staff-doc-fields input,.staff-doc-fields textarea{max-width:100%;min-width:0}
+.staff-doc-item{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:center;border-top:1px solid #dce4d8;padding:12px 0;overflow-wrap:anywhere;min-width:0}
+.staff-doc-item>div:first-child{flex:1 1 180px;min-width:0}
+.staff-doc-item p{margin:4px 0;font-size:14px}
+.staff-doc-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.staff-doc-actions a{color:#31563f;font-weight:600;padding:9px 5px}

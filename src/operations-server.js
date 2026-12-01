@@ -1,0 +1,426 @@
+// Operational workspace; the financial ledger is never changed by these actions.
+const opsRoles=['Encargada','Personal de farmacia','Colaborador'];
+const opsCategories=['Alimentos','Limpieza','Farmacia e insumos de enfermería','Otros'];
+const opsTypes=['Solicitud','Por agotarse','Agotado','Desperdicio'];
+const opsAssetCategories=['Fisioterapia','Mobiliario','Equipo médico','Cocina','Limpieza y equipo','Electrónica','Otros'];
+const opsAssetConditions=['Bueno','Regular','Requiere reparación','Fuera de servicio','No localizado'];
+const opsBelongingCategories=['Ropa y calzado','Higiene personal','Artículos personales','Equipo y ayudas personales','Otros'];
+const opsBelongingConditions=['Bueno','Regular','Dañado','No localizado','Agotado','Entregado a familia'];
+const opsBelongingUnits=['Piezas','Pares','Envases','Paquetes','Juegos','Otros'];
+const opsMedicationCategories=['Medicamento','Insumos de enfermería'];
+const opsMedicationCategory=v=>v==='Material de curación e insumos de enfermería'?'Insumos de enfermería':v;
+const opsEmail=v=>String(v||'').trim().toLowerCase();
+const opsText=(v,max=500)=>String(v??'').trim().slice(0,max);
+function opsRequireText(v,message,max=200){const t=opsText(v,max);requireValue(t,message);return t}
+function opsNumber(v,label,{optional=false,zero=false}={}){if(optional&&(v==null||v===''))return null;const n=Number(v);requireValue(v!==''&&v!=null&&Number.isFinite(n)&&(zero?n>=0:n>0)&&n<=1e7,label);return superRound(n)}
+function opsDate(v,optional=false){if(optional&&!v)return '';date(v);return v}
+function opsAt(v){requireValue(typeof v==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v)&&Number.isFinite(superTime(v))&&new Date(superTime(v)).toISOString().slice(0,16)===v&&v<=superNow(),'Indica fecha y hora reales, no futuras.');return v}
+function opsData(s){return s.operations??={access:[],requests:[],menus:[],pharmacy:[],stockEvents:[],assets:[],audit:[]}}
+// An owner-authorized, server-only batch is applied once. Later manual role changes
+// and deactivation remain authoritative; no personal identifiers live in the source.
+function opsProvisionConfiguredAccess(s,req,env){
+ if(!env.RENARA_ADMIN_EMAIL)return false;
+ const email=opsEmail(req.headers.get('oai-authenticated-user-email')),owner=opsEmail(env.RENARA_ADMIN_EMAIL);
+ if(!email||!req.headers.get('oai-authenticated-user-id'))return false;
+ const batches=[env.RENARA_INITIAL_OPERATORS_JSON,...Object.keys(env).filter(k=>/^RENARA_OPERATORS_BATCH_[0-9]+$/.test(k)).sort().map(k=>env[k])].filter(Boolean);
+ let changed=false;
+ for(const raw of batches){
+  let config;try{config=JSON.parse(raw)}catch{throw Error('La configuración de acceso no es válida.')}
+  requireValue(config&&typeof config.batch==='string'&&/^[a-zA-Z0-9_-]{1,60}$/.test(config.batch)&&Array.isArray(config.people)&&config.people.length>0&&config.people.length<=20,'La configuración de acceso no es válida.');
+  if((s.operations?.provisionedAccessBatches||[]).includes(config.batch))continue;
+  const people=config.people.map(p=>({email:opsEmail(p?.email),name:opsText(p?.name,200),role:p?.role,active:true,...(p?.position?{position:opsText(p.position,100)}:{})}));
+  requireValue(people.every(p=>p.name&&p.email!==owner&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.email)&&opsRoles.includes(p.role))&&new Set(people.map(p=>p.email)).size===people.length,'La configuración de acceso no es válida.');
+  if(email!==owner&&!people.some(p=>p.email===email))continue;
+  const actor={id:'site-access-provisioning',email:owner,role:'Administración'};
+  people.forEach((p,i)=>opsApply(s,'access',{...p,requestId:'provision-'+config.batch+'-'+i},actor));
+  (opsData(s).provisionedAccessBatches??=[]).push(config.batch);changed=true;
+ }
+ return changed;
+}
+function opsRole(s,req,env){
+ const email=opsEmail(req.headers.get('oai-authenticated-user-email')),id=req.headers.get('oai-authenticated-user-id');
+ if(!id||!email||!env.RENARA_ADMIN_EMAIL)return null;
+ if(email===opsEmail(env.RENARA_ADMIN_EMAIL))return 'Administración';
+ const role=s.operations?.access?.find(x=>x.active&&x.email===email)?.role;return opsRoles.includes(role)?role:null;
+}
+function opsActor(req,role){return {id:req.headers.get('oai-authenticated-user-id'),email:opsEmail(req.headers.get('oai-authenticated-user-email')),role}}
+function opsResidents(s){return (s.residents||[]).filter(r=>r.active!==false&&(!r.end||r.end>=superNow().slice(0,10))&&(!r.exitDate||r.exitDate>=superNow().slice(0,10))).map(r=>({name:r.name})).filter(r=>r.name)}
+const opsAssetScope=a=>a?.scope==='Residente'?'Residente':'Renara';
+function opsAssetResident(s,a){return a.residentKey?(s.residents||[]).find(r=>r.assetInventoryId===a.residentKey):(s.residents||[]).find(r=>r.name===a.resident)}
+function opsAssetResidentActive(s,a){const r=opsAssetResident(s,a);return !!r&&opsResidents(s).some(x=>x.name===r.name)}
+function opsAssetVisible(s,a,admin){return admin||!a.archived&&(opsAssetScope(a)==='Renara'?a.category==='Fisioterapia':opsAssetResidentActive(s,a))}
+function opsAssetFields(a){const {name,category,quantity,unit,location,condition,code,maintenance,note,scope,resident,updatedAt,updatedBy,createdAt}=a||{};return {name,category,quantity,unit:unit||'Piezas',location,condition,code,maintenance,note,scope:opsAssetScope(a),resident,updatedAt,updatedBy,createdAt}}
+function opsAssetView(s,a,admin){const scope=opsAssetScope(a),resident=scope==='Residente'?(opsAssetResident(s,a)?.name||a.resident||''):'',residentActive=scope==='Residente'&&opsAssetResidentActive(s,a);
+ return admin?{...a,scope,resident,residentActive,unit:a.unit||'Piezas'}:{...opsAssetFields(a),id:a.id,resident,residentActive,archived:false,history:(a.history||[]).map(h=>({kind:h.kind,at:h.at,by:h.by,reason:h.reason,before:opsAssetFields(h.before)}))};
+}
+const opsIsPharmacy=x=>x.category===opsCategories[2];
+const opsVisiblePharmacy=(s,p,admin)=>admin||!p.archived&&(p.scope!=='Residente'||opsResidents(s).some(r=>r.name===p.resident));
+const opsScheduleIntervals=[4,6,8,12,24,48];
+function opsScheduleAt(d,t){
+ const day=opsDate(d);requireValue(/^([01]\d|2[0-3]):[0-5]\d$/.test(t||''),'Indica la hora de la primera toma.');
+ return day+'T'+t;
+}
+const opsStockAt=t=>t.length===10?t+'T00:00':t;
+const opsLotOrder=(a,b)=>(a.expiry||'9999-12-31').localeCompare(b.expiry||'9999-12-31')||a.id.localeCompare(b.id);
+const opsUsableLot=(l,at)=>!l.voided&&(!l.expiry||l.expiry>=at.slice(0,10));
+function opsScheduledCount(r,from,to){
+ const rule=r?.inventorySchedule;if(!rule||r.status!=='Vigente'||to<=from)return 0;
+ const first=superTime(rule.firstAt),step=rule.intervalHours*3600000,end=r.end?superTime(r.end+'T23:59'):Infinity,start=r.start?superTime(r.start+'T00:00'):-Infinity;
+ const count=t=>Math.max(0,Math.floor((Math.min(t,end)-first)/step)+1),lower=Math.max(superTime(from),start-1);
+ return Math.max(0,count(superTime(to))-count(lower));
+}
+function opsNewProjection(p,at){return {at,startedAt:at,lots:Object.fromEntries((p.lots||[]).filter(l=>!l.voided).map(l=>[l.id,l.quantity])),reviewLots:[],credit:0}}
+function opsProjectTo(p,asOf){
+ const at=opsStockAt(asOf),base=p.projection||opsNewProjection(p,at);
+ const next={...base,at:at<base.at?base.at:at,lots:{...base.lots},reviewLots:[...(base.reviewLots||[])]};
+ let consumed=0;const rule=p.regimen?.inventorySchedule;
+ const lots=(p.lots||[]).filter(l=>!l.voided).slice().sort(opsLotOrder);
+ for(const l of lots){
+  let quantity=Math.max(0,Math.min(l.quantity,next.lots[l.id]??l.quantity));
+  if(rule&&at>base.at){
+   const limit=l.expiry&&l.expiry+'T23:59'<at?l.expiry+'T23:59':at;
+   const demand=Math.max(0,superRound(opsScheduledCount(p.regimen,base.at,limit)*rule.unitsPerDose-(base.credit||0)));
+   const used=Math.min(quantity,Math.max(0,superRound(demand-consumed)));
+   quantity=superRound(quantity-used);consumed=superRound(consumed+used);
+  }
+  next.lots[l.id]=quantity;
+ }
+ if(rule&&at>base.at)next.credit=Math.max(0,superRound((base.credit||0)-opsScheduledCount(p.regimen,base.at,at)*rule.unitsPerDose));
+ return next;
+}
+// Reconcile real movements without ever fabricating an administration record.
+function opsProjectionMovement(p,lot,delta,kind,use,at,quant){
+ if(!p.projection&&!p.regimen?.inventorySchedule)return null;
+ if(!p.projection&&p.regimen?.status!=='Vigente')return null;
+ const late=!!p.projection&&at<p.projection.at,when=late?p.projection.at:at,projected=opsProjectTo(p,when),before=projected.lots[lot.id]??lot.quantity;
+ const usable=(p.lots||[]).filter(l=>opsUsableLot(l,when));
+ const availableBefore=superRound(usable.reduce((n,l)=>n+Math.min(l.quantity,projected.lots[l.id]??l.quantity),0));
+ const rawBefore=superRound(usable.reduce((n,l)=>n+l.quantity,0)),rawAfter=superRound(lot.quantity+delta);
+ let after;
+ if(kind==='Conteo físico')after=quant;
+ else if(kind.startsWith('Entrada'))after=superRound(before+delta);
+ else after=Math.max(0,superRound(before+delta));
+ projected.lots[lot.id]=Math.min(rawAfter,after);
+ if(kind==='Salida'&&use==='Consumo de medicamento'&&opsUsableLot(lot,when)){
+  // Match a confirmed consumption against already expected use, even when a
+  // different valid lot was actually used. Excess actual use decreases the estimate.
+  const pending=Math.max(0,superRound(rawBefore-availableBefore));
+  if(p.regimen?.status==='Vigente'&&p.regimen.inventorySchedule&&(!p.regimen.end||p.regimen.end>=when.slice(0,10)))projected.credit=superRound((projected.credit||0)+Math.max(0,quant-pending));
+  const target=Math.max(0,Math.min(superRound(rawBefore+delta),superRound(availableBefore-Math.max(0,quant-pending))));
+  let credit=superRound(target-usable.reduce((n,l)=>n+(projected.lots[l.id]??l.quantity),0));
+  for(const l of usable.slice().sort(opsLotOrder)){
+   if(credit<=0)break;
+   const capacity=(l.id===lot.id?rawAfter:l.quantity)-(projected.lots[l.id]??l.quantity),restore=Math.max(0,Math.min(capacity,credit));
+   projected.lots[l.id]=superRound((projected.lots[l.id]??l.quantity)+restore);credit=superRound(credit-restore);
+  }
+ }
+ if(late){projected.credit=0;projected.reviewLots=[...new Set([...projected.reviewLots,...(p.lots||[]).filter(l=>!l.voided&&(l.quantity>0||l.id===lot.id)).map(l=>l.id)])];}
+ else if(kind==='Conteo físico'){if(projected.reviewLots.length)projected.credit=0;projected.reviewLots=projected.reviewLots.filter(x=>x!==lot.id);}
+ return projected;
+}
+function opsStock(p,asOf=superNow()){
+ const dateAt=opsStockAt(asOf),day=dateAt.slice(0,10),lots=(p.lots||[]).filter(l=>!l.voided),valid=lots.filter(l=>opsUsableLot(l,dateAt)),available=superRound(valid.reduce((n,l)=>n+l.quantity,0)),expired=superRound(lots.filter(l=>l.expiry&&l.expiry<day).reduce((n,l)=>n+l.quantity,0)),expiring=lots.filter(l=>l.quantity>0&&l.expiry&&l.expiry>=day&&l.expiry<=superDateAdd(day,30)).length;
+ const r=p.regimen,rule=r?.inventorySchedule,activeRegimen=!r||r.status==='Vigente'&&(!r.start||r.start<=day)&&(!r.end||r.end>=day),projection=p.projection?opsProjectTo(p,dateAt):null,review=!!projection?.reviewLots?.length,estimatedAvailable=projection&&!review&&lots.length?superRound(valid.reduce((n,l)=>n+(projection.lots[l.id]??l.quantity),0)):null,effective=estimatedAvailable??available;
+ const rate=rule?superRound(rule.unitsPerDose*24/rule.intervalHours):p.dailyUse,days=!review&&rate>0&&activeRegimen?effective/rate:null;
+ let estimatedEnd=days==null||days>3650?null:superDateAdd(day,Math.floor(days)),nextScheduled=null;
+ if(rule&&r.status==='Vigente'&&(!r.end||r.end>=day)){
+  const first=superTime(rule.firstAt),step=rule.intervalHours*3600000,next=first+Math.max(0,Math.floor((superTime(dateAt)-first)/step)+1)*step;
+  if(Number.isFinite(next)&&next<superTime('9999-12-31T23:59')){
+   nextScheduled=new Date(next).toISOString().slice(0,16);
+   if(r.end&&nextScheduled.slice(0,10)>r.end)nextScheduled=null;
+   if(projection&&!review&&lots.length){
+    if(effective<=0)estimatedEnd=day;
+    else if(nextScheduled){const count=Math.ceil((effective+(projection.credit||0))/rule.unitsPerDose),end=next+(count-1)*step;estimatedEnd=end-superTime(dateAt)>3650*86400000?null:new Date(end).toISOString().slice(0,10);if(r.end&&estimatedEnd&&estimatedEnd>r.end)estimatedEnd=null;}
+    else estimatedEnd=null;
+   }
+  }
+ }
+ if(review||!lots.length||rule&&!projection)estimatedEnd=null;
+ return {available,estimatedAvailable,expired,expiring,days,estimatedEnd,nextScheduled,dailyUse:rate??null,projectionAt:projection?.startedAt||null,projectionReview:review,reviewLots:projection?.reviewLots||[],status:!lots.length?'Sin conteo':review?'Por confirmar':effective<=0?'Agotado':effective<=p.minimum?'Por agotarse':'Disponible'};
+}
+function opsView(s,role,actor={role},week){
+ const o=s.operations||{},admin=role==='Administración',manager=role==='Encargada',full=admin||manager;
+ const team=teamView(s,actor,week);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],assets:[],assetResidents:[],stockEvents:[]};
+ const visiblePharmacy=(o.pharmacy||[]).filter(p=>opsVisiblePharmacy(s,p,admin));
+ const requests=(o.requests||[]).filter(r=>(full||opsIsPharmacy(r))&&(admin||!r.pharmacyId||visiblePharmacy.some(p=>p.id===r.pharmacyId))).map(r=>{
+  const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,quantity:r.quantity,unit:r.unit,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,addedToList:!!r.listId,depletionRecorded:!!r.depletionId};
+  if(admin&&r.type==='Desperdicio'&&r.productId&&r.quantity!=null){const p=(s.superProducts||[]).find(p=>p.id===r.productId),st=p&&superStats(s,p);if(st?.price!=null&&p.unit===r.unit)v.estimatedCost=centsRound(st.price*r.quantity)}return v;
+ });
+ return {role,team,requests,menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
+ pharmacy:visiblePharmacy.map(p=>admin?{...p,category:opsMedicationCategory(p.category),stock:opsStock(p)}:{id:p.id,scope:p.scope,resident:p.resident,category:opsMedicationCategory(p.category),name:p.name,strength:p.strength,unit:p.unit,minimum:p.minimum,dailyUse:p.dailyUse,regimen:p.regimen,note:p.note,lots:p.lots,stock:opsStock(p)}),
+ assets:(o.assets||[]).filter(a=>opsAssetVisible(s,a,admin)).map(a=>opsAssetView(s,a,admin)),assetResidents:(admin?(s.residents||[]):opsResidents(s)).map(r=>({name:r.name,active:opsResidents(s).some(x=>x.name===r.name)})),
+ stockEvents:full?(o.stockEvents||[]).filter(e=>admin||visiblePharmacy.some(p=>p.id===e.productId)).map(e=>{const {cost,store,...rest}=e;return admin?e:rest}):[],
+ ...(admin?{access:o.access||[],audit:(o.audit||[]).slice(-100).reverse(),lists:(s.shoppingLists||[]).filter(l=>!l.template).map(l=>({id:l.id,name:superListTitle(l)}))}:{})};
+}
+function opsApply(s,action,d,actor){
+ const role=actor.role,admin=role==='Administración',full=admin||role==='Encargada';requireValue(admin||opsRoles.includes(role),'No tienes acceso operativo.');
+ requireValue(d&&typeof d==='object','Datos inválidos.');
+ const o=opsData(s),find=(arr,id)=>{const x=arr.find(x=>x.id===id);requireValue(x,'Registro no encontrado.');return x};
+ const requestId=opsRequireText(d.requestId,'Falta el identificador de la operación.',100);
+ const existing=o.audit.find(a=>a.requestId===requestId&&a.actor.id===actor.id);
+ if(existing)return existing.result;
+ const stamp={createdAt:new Date().toISOString(),createdBy:actor},id=crypto.randomUUID();
+ let result=id;
+ if(teamActions.includes(action)){
+  result=teamApply(s,action,d,actor,id,stamp);
+  // A roster approval may replace the state via an atomic clone.
+  const current=opsData(s);current.audit.push({id:crypto.randomUUID(),requestId,action,result,actor,at:stamp.createdAt});return result;
+ }
+ requireValue(role!=='Colaborador','Acceso restringido al espacio de equipo.');
+ if(action==='request'){
+  requireValue(opsTypes.includes(d.type)&&opsCategories.includes(d.category),'Elige tipo y categoría.');
+  requireValue(full||d.category===opsCategories[2]&&['Solicitud','Por agotarse','Agotado'].includes(d.type),'Solo puedes notificar farmacia.');
+  requireValue(d.type!=='Desperdicio'||full&&d.category!==opsCategories[2],'Utiliza las salidas de farmacia para medicamentos e insumos.');
+  const p=d.productId?(s.superProducts||[]).find(p=>p.id===d.productId):null,ph=d.pharmacyId?find(o.pharmacy,d.pharmacyId):null;
+  requireValue(!d.productId||p&&full&&d.category!==opsCategories[2]&&!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category),'Producto no disponible.');
+  if(p)requireValue(d.category===(p.category===superCategories[0]?'Alimentos':['Limpieza','Higiene personal','Desechables'].includes(p.category)?'Limpieza':'Otros'),'La categoría no corresponde al producto.');
+  requireValue(!d.pharmacyId||d.category===opsCategories[2]&&ph&&!ph.archived,'Producto de farmacia no disponible.');
+  const product=p?.name||(ph?[ph.name,ph.strength,ph.scope==='Residente'?'Residente: '+ph.resident:'Inventario general'].filter(Boolean).join(' · '):opsRequireText(d.product,'Indica el producto.')),unit=p?.unit||ph?.unit||opsRequireText(d.unit||'pza','Indica la unidad.',40),at=opsAt(d.at);
+  const quantity=opsNumber(d.quantity,'Indica una cantidad válida.',{optional:!['Solicitud','Desperdicio'].includes(d.type)});
+  requireValue(!ph||quantity==null||Number.isFinite(quantity),'Revisa cantidad.');
+  if(p&&d.type==='Desperdicio')requireValue(quantity>0,'Indica cuánto se desperdició.');
+  const reason=opsText(d.reason,300);if(d.type==='Desperdicio')requireValue(reason,'Indica motivo del desperdicio.');
+  const r={id,type:d.type,category:d.category,product,productId:p?.id||'',pharmacyId:ph?.id||'',quantity,unit,at,reason,note:opsText(d.note),status:'Pendiente',...stamp};
+  // A confirmed depletion contributes to the shopping module only if a valid open acquisition exists.
+  if(d.type==='Agotado'&&p){
+   const c=superCycles(s,p.id,at),prior=(s.superDepletions||[]).find(x=>!x.voided&&x.productId===p.id&&x.at===at);
+   if(prior)r.depletionId=prior.id;
+   else if(c.open.length&&superDays(c.open[0].at,at)>0){
+    const candidate={id:crypto.randomUUID(),productId:p.id,at,note:'Agotamiento notificado en Operaciones · '+opsText(d.note),requestId:'ops-'+requestId,actor:actor.email,updatedAt:stamp.createdAt};
+    const test={...s,superDepletions:[...(s.superDepletions||[]),candidate]};
+    if(!superCycles(test,p.id).invalid.length){(s.superDepletions??=[]).push(candidate);r.depletionId=candidate.id}
+   }
+  }
+  o.requests.push(r);
+ }else if(action==='decision'){
+  requireValue(admin,'Solo administración autoriza solicitudes.');const r=find(o.requests,d.id);
+  requireValue(['Aprobada','Rechazada','Pospuesta','Atendida'].includes(d.status),'Elige una decisión.');
+  requireValue(!r.listId||d.status==='Atendida','La solicitud ya se incorporó a una lista.');
+  r.status=d.status;r.decision=opsText(d.note);r.decidedAt=stamp.createdAt;r.decidedBy=actor.email;result=r.id;
+ }else if(action==='approvedList'){
+  requireValue(admin,'Solo administración crea las listas de compras.');
+  const eligible=o.requests.filter(r=>r.status==='Aprobada'&&!r.listId&&!opsIsPharmacy(r)&&r.type!=='Desperdicio');
+  requireValue(eligible.length,'No hay solicitudes de supermercado aprobadas sin lista.');
+  const planned=opsDate(d.date),items=[];
+  for(const r of eligible){const current=(s.superProducts||[]).find(p=>p.id===r.productId)|| (s.superProducts||[]).find(p=>normalized(p.name)===normalized(r.product)&&p.unit===r.unit);
+   const unit=current?.unit||(['kg','L','pza'].includes(r.unit)?r.unit:'pza'),name=current?.name||r.product,cat=current?.category||({Alimentos:superCategories[0],Limpieza:'Limpieza',Otros:'Otros'})[r.category];
+   const key=normalized(name)+'|'+unit,match=items.find(i=>i.key===key);
+   if(match){if(r.quantity!=null)match.quantity=(match.quantity||0)+r.quantity;match.note+=' · '+r.note;continue}
+   items.push({key,productId:current?.id,name,unit,category:cat,quantity:r.quantity??null,price:null,note:r.note||r.reason,bought:false,store:''})
+  }
+  result=superAction(s,'superListSave',{requestId:'ops-'+requestId,name:opsRequireText(d.name,'Indica nombre de la lista.'),planned,items,template:false,note:'Solicitudes aprobadas en Operaciones; no son pagos.'},actor.email);
+  for(const r of eligible)r.listId=result;
+ }else if(action==='menu'){
+  requireValue(full,'Acceso restringido.');const week=opsDate(d.week);requireValue(superPeriod('Semanal',week).start===week,'Elige el lunes de la semana.');
+  requireValue(Array.isArray(d.days)&&d.days.length===7,'Completa los siete días.');
+  const days=d.days.map((v,i)=>({date:superDateAdd(week,i),breakfast:opsText(v.breakfast,300),lunch:opsText(v.lunch,300),dinner:opsText(v.dinner,300),snacks:opsText(v.snacks,300)}));
+  const old=o.menus.find(m=>m.week===week),values={week,days,note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
+  if(old){Object.assign(old,values);result=old.id}else o.menus.push({id,...values,...stamp});
+ }else if(action==='pharmacySave'){
+  const old=d.id?find(o.pharmacy,d.id):null;
+  requireValue(!old||!old.archived&&opsVisiblePharmacy(s,old,admin),'Ficha no disponible.');
+  const scope=d.scope,category=opsMedicationCategory(d.category);requireValue(['General','Residente'].includes(scope)&&opsMedicationCategories.includes(category),'Selecciona inventario y categoría.');
+  const resident=scope==='Residente'?opsRequireText(d.resident,'Selecciona residente.'):'';requireValue(scope==='General'||opsResidents(s).some(r=>r.name===resident)||old?.resident===resident,'Residente no disponible.');
+  const name=opsRequireText(d.name,'Escribe el medicamento o insumo.'),unit=opsRequireText(d.unit,'Indica unidad de inventario.',40);
+  if(old&&old.lots?.length)requireValue(old.scope===scope&&old.resident===resident&&old.unit===unit,'No cambies propietario o unidad de un producto con existencias. Crea su ficha correcta.');
+  requireValue(!o.pharmacy.some(p=>p!==old&&!p.archived&&p.scope===scope&&p.resident===resident&&normalized(p.name)===normalized(name)&&normalized(p.strength)===normalized(d.strength)),'Ya existe este producto en el inventario seleccionado.');
+  const values={scope,resident,category,name,strength:opsText(d.strength,100),unit,minimum:opsNumber(d.minimum??0,'Existencia mínima inválida.',{zero:true}),dailyUse:opsNumber(d.dailyUse,'Consumo diario inválido.',{optional:true}),note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
+  if(scope==='Residente'&&category==='Medicamento'){
+   const regimen={indication:opsText(d.indication,500),dose:opsText(d.dose,200),route:opsText(d.route,100),schedule:opsText(d.schedule,300),source:opsText(d.source,200),start:opsDate(d.start,true),end:opsDate(d.end,true),status:d.regimenStatus||'Por confirmar'};
+   requireValue(['Vigente','Suspendido','Por confirmar','Finalizado'].includes(regimen.status),'Revisa estado del tratamiento.');
+   if(regimen.start&&regimen.end)requireValue(regimen.end>=regimen.start,'Fechas de tratamiento inválidas.');
+   const frequency=d.frequencyHours===undefined?old?.regimen?.inventorySchedule?.intervalHours:d.frequencyHours;
+   if(frequency!==undefined&&frequency!==null&&frequency!==''){
+    const intervalHours=Number(frequency);requireValue(opsScheduleIntervals.includes(intervalHours),'Selecciona una frecuencia programada válida.');
+    const unitsPerDose=opsNumber(d.unitsPerDose??old?.regimen?.inventorySchedule?.unitsPerDose,'Indica la cantidad de unidades por toma.');requireValue(unitsPerDose>0,'La cantidad por toma debe ser mayor que cero.');
+    const firstAt=d.firstDoseDate!==undefined||d.firstDoseTime!==undefined?opsScheduleAt(d.firstDoseDate,d.firstDoseTime):old?.regimen?.inventorySchedule?.firstAt;
+    requireValue(firstAt&&(!regimen.start||firstAt.slice(0,10)>=regimen.start)&&(!regimen.end||firstAt.slice(0,10)<=regimen.end),'La primera toma debe estar dentro de la vigencia del tratamiento.');
+    regimen.inventorySchedule={intervalHours,unitsPerDose,firstAt};
+    if(!regimen.schedule)regimen.schedule='Cada '+intervalHours+' horas';
+    if(!regimen.dose)regimen.dose=unitsPerDose+' '+unit;
+    values.dailyUse=superRound(unitsPerDose*24/intervalHours);
+   }
+
+   if(regimen.status==='Vigente')requireValue(regimen.dose&&regimen.schedule&&regimen.source&&regimen.indication,'Para marcar vigente indica dosis, horario, motivo y fuente de la indicación clínica.');
+   if(regimen.status!=='Vigente')values.dailyUse=null;
+   values.regimen=regimen;
+  }else values.regimen=null;
+  // A change of plan takes effect for projections from the moment it is saved;
+  // previously expected consumption is retained until the stock is counted.
+  if(old?.projection){values.projection=opsProjectTo(old,superNow());if(JSON.stringify(old.regimen?.inventorySchedule)!==JSON.stringify(values.regimen?.inventorySchedule)||old.regimen?.status!==values.regimen?.status||old.regimen?.start!==values.regimen?.start||old.regimen?.end!==values.regimen?.end)values.projection.credit=0;}
+  else if(values.regimen?.status==='Vigente'&&values.regimen.inventorySchedule&&old?.lots?.length)values.projection=opsNewProjection(old,superNow());
+  if(old){old.history??=[];old.history.push({before:{...old,history:undefined,lots:undefined},at:stamp.createdAt,by:actor.email});Object.assign(old,values);result=old.id}
+  else o.pharmacy.push({id,...values,lots:[],...stamp});
+ }else if(action==='stock'){
+  const p=find(o.pharmacy,d.id);requireValue(!p.archived&&opsVisiblePharmacy(s,p,admin),'Ficha no disponible.');
+  requireValue(['Entrada por compra','Entrada sin compra','Salida','Conteo físico'].includes(d.kind),'Selecciona tipo de movimiento.');
+  requireValue(admin||d.kind!=='Entrada por compra','Solo administración registra compras.');
+  const at=opsAt(d.at),quant=opsNumber(d.quantity,'Revisa la cantidad.',{zero:d.kind==='Conteo físico'}),reason=opsRequireText(d.reason,'Indica el motivo del movimiento.',300);
+  let lot=d.lotId?find(p.lots||[],d.lotId):null,delta;
+  if(d.kind.startsWith('Entrada')){
+   const expiry=opsDate(d.expiry,true),code=opsText(d.code,100);
+   if(lot)requireValue(lot.expiry===expiry&&lot.code===code,'Para otro lote o caducidad crea un lote nuevo.');
+   else{lot={id:crypto.randomUUID(),code,expiry,quantity:0};(p.lots??=[]).push(lot)}
+   delta=quant;
+  }else{requireValue(lot,'Selecciona lote.');delta=d.kind==='Conteo físico'?quant-lot.quantity:-quant;requireValue(lot.quantity+delta>=0,'La salida supera las existencias del lote.')}
+  const use=d.kind==='Salida'&&opsMedicationCategory(p.category)==='Medicamento'&&d.use==='Consumo de medicamento'?'Consumo de medicamento':'Otra salida';
+  const projected=opsProjectionMovement(p,lot,delta,d.kind,use,at,quant);
+  lot.quantity=superRound(lot.quantity+delta);
+  if(projected)p.projection=projected;
+  const event={id,productId:p.id,lotId:lot.id,kind:d.kind,delta,quantity:quant,at,reason,after:lot.quantity,...(d.kind==='Salida'?{use}:{}),...stamp};
+  if(admin&&d.kind==='Entrada por compra'){event.cost=opsNumber(d.cost,'Importe inválido.',{optional:true,zero:true});event.store=opsText(d.store,200)}
+  o.stockEvents.push(event);
+ }else if(action==='access'){
+  requireValue(admin,'Solo administración gestiona permisos.');const email=opsEmail(d.email);
+  requireValue(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)&&email!==actor.email,'Indica un correo válido diferente al de administración.');
+  requireValue(opsRoles.includes(d.role),'Rol inválido.');const old=o.access.find(x=>x.email===email),values={email,name:opsRequireText(d.name,'Indica el nombre.'),role:d.role,active:d.active===true,updatedAt:stamp.createdAt,updatedBy:actor.email};
+  if(d.position!==undefined)values.position=opsText(d.position,100);
+  if(d.staffName!==undefined){const selected=opsText(d.staffName,200);if(selected==='__auto__'){if(old)delete old.staffName;}else{requireValue(!selected||teamStaff(s).some(p=>rosterSamePerson(s,p,selected)),'Selecciona un colaborador activo.');requireValue(!selected||!o.access.some(a=>a!==old&&a.active&&a.staffName&&rosterSamePerson(s,a.staffName,selected)),'Esa ficha ya está vinculada a otra cuenta.');values.staffName=selected;}}
+  if(old){Object.assign(old,values);result=old.id}else o.access.push({id,...values,...stamp});
+ }else if(action==='assetSave'){
+  const assets=o.assets??=[],old=d.id?find(assets,d.id):null;
+  requireValue(!old||!old.archived,'Reactiva el bien antes de editarlo.');
+  requireValue(!old||opsAssetVisible(s,old,admin),'No tienes permiso para modificar este inventario.');
+  const scope=d.scope||opsAssetScope(old),personal=scope==='Residente';
+  requireValue(['Renara','Residente'].includes(scope)&&(!old||opsAssetScope(old)===scope),'No cambies el propietario del bien. Registra una ficha separada.');
+  requireValue((personal?opsBelongingCategories:opsAssetCategories).includes(d.category)&&(personal?opsBelongingConditions:opsAssetConditions).includes(d.condition),'Selecciona categoría y estado.');
+  requireValue(admin||personal||d.category==='Fisioterapia','Solo puedes registrar equipo de fisioterapia o pertenencias de residentes.');
+  requireValue(admin||(!Object.hasOwn(d,'cost')&&!Object.hasOwn(d,'acquired')),'Solo administración registra costos o datos de adquisición.');
+  let resident=null,residentKey='',residentName='';
+  if(personal){
+   resident=old?opsAssetResident(s,old):(s.residents||[]).find(r=>r.name===d.resident);
+   requireValue(resident&&(!old||!d.resident||d.resident===resident.name),'No cambies el residente propietario de la ficha.');
+   requireValue(admin||opsResidents(s).some(r=>r.name===resident.name),'El residente no está activo.');
+   residentName=resident.name;residentKey=resident.assetInventoryId||crypto.randomUUID();
+  }
+  const name=opsRequireText(d.name,'Indica el nombre del bien.'),location=opsRequireText(d.location,'Indica dónde se encuentra.',150),quantity=opsNumber(d.quantity,'Indica una cantidad válida.',{zero:personal});
+  requireValue(Number.isInteger(Number(d.quantity))&&(personal||quantity>=1),'Indica una cantidad entera válida.');
+  requireValue(quantity>0||['No localizado','Agotado','Entregado a familia'].includes(d.condition),'Una cantidad de cero requiere indicar que está agotado, entregado o no localizado.');
+  const unit=personal?(d.unit||old?.unit||'Piezas'):'Piezas';requireValue((personal?opsBelongingUnits:['Piezas']).includes(unit),'Selecciona la unidad de inventario.');
+  const code=opsText(d.code,100);
+  if(code)requireValue(!assets.some(a=>a!==old&&!a.archived&&opsAssetScope(a)===scope&&(!personal||opsAssetResident(s,a)===resident)&&a.code&&normalized(a.code)===normalized(code)),'Ese identificador ya se utiliza en otra ficha activa de este inventario.');
+  const reason=opsText(d.reason,300);
+  if(!admin&&old&&(old.quantity!==quantity||old.condition!==d.condition||old.location!==location||(old.unit||'Piezas')!==unit))requireValue(reason,'Indica el motivo del cambio de cantidad, ubicación o estado.');
+  const values={scope,resident:residentName,residentKey,name,category:d.category,condition:d.condition,quantity,unit,location,code,maintenance:personal?'':opsDate(d.maintenance,true),note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
+  if(admin){values.acquired=opsDate(d.acquired,true);values.cost=opsNumber(d.cost,'Revisa el costo total.',{optional:true,zero:true})}
+  if(resident&&!resident.assetInventoryId)resident.assetInventoryId=residentKey;
+  if(old){const {history,...before}=old;(old.history??=[]).push({kind:'Actualización',at:stamp.createdAt,by:actor.email,reason,before});Object.assign(old,values);result=old.id}
+  else assets.push({id,...values,archived:false,history:[],...stamp});
+ }else if(action==='assetArchive'||action==='assetRestore'){
+  requireValue(admin,'Solo administración gestiona el inventario de equipo.');
+  const assets=o.assets??=[],a=find(assets,d.id),archiving=action==='assetArchive';
+  requireValue(!!a.archived!==archiving,archiving?'El bien ya está dado de baja.':'El bien ya está activo.');
+  const reason=opsRequireText(d.reason,'Indica el motivo.',300);
+  if(!archiving&&a.code)requireValue(!assets.some(x=>x!==a&&!x.archived&&opsAssetScope(x)===opsAssetScope(a)&&(opsAssetScope(a)!=='Residente'||opsAssetResident(s,x)===opsAssetResident(s,a))&&x.code&&normalized(x.code)===normalized(a.code)),'Ese identificador ya está en uso. Corrige la ficha activa antes de reactivar.');
+  const {history,...before}=a;(a.history??=[]).push({kind:archiving?'Baja':'Reactivación',at:stamp.createdAt,by:actor.email,reason,before});
+  a.archived=archiving;a.archiveReason=archiving?reason:'';a.archivedAt=archiving?stamp.createdAt:'';a.updatedAt=stamp.createdAt;a.updatedBy=actor.email;result=a.id;
+ }else if(action==='archivePharmacy'){
+  requireValue(admin,'Solo administración archiva fichas.');const p=find(o.pharmacy,d.id);requireValue(p.lots.every(l=>l.quantity===0),'Registra la salida o el conteo de existencias antes de archivar.');p.archived=true;p.archiveReason=opsRequireText(d.reason,'Indica motivo.');p.archivedAt=stamp.createdAt;result=p.id;
+ }else throw Error('Operación no permitida.');
+ o.audit.push({id:crypto.randomUUID(),requestId,action,result,actor,at:stamp.createdAt});
+ return result;
+}
+// Shared work planning: explicit allowlists, no payroll fields or private notes.
+const teamActions=['teamActivity','teamActivityArchive','teamIndicator','teamIndicatorArchive','teamShiftRequest','teamShiftOffer','teamShiftDecision','teamShiftWithdraw'];
+function teamWeek(v){const d=v||superNow().slice(0,10);opsDate(d);return superPeriod('Semanal',d).start}
+function teamStaff(s){const safe={...s,staff:s.staff||[],shifts:s.shifts||[],records:s.records||[]};return activeStaffDirectory(safe).map(p=>p.name).filter(Boolean).sort((a,b)=>a.localeCompare(b,'es'))}
+function teamIdentity(s,actor){
+ if(actor?.role==='Administración')return {name:'Administración',person:'',admin:true};
+ const a=(s.operations?.access||[]).find(x=>x.active&&x.email===actor?.email),name=a?.name||'Colaborador',position=a?.position||'',staff=teamStaff(s);
+ if(a&&Object.hasOwn(a,'staffName'))return {name,position,person:staff.find(p=>rosterSamePerson(s,p,a.staffName))||'',admin:false};
+ // The existing authorized accounts use full names and the roster uses short names.
+ const n=normalized(name),alias=normalized(s.renaraPrivate?.rosterAliases?.[n]||n);
+ const matches=staff.filter(p=>normalized(p)===alias||n.startsWith(normalized(p)+' '));
+ return {name,position,person:matches.length===1?matches[0]:'',admin:false};
+}
+function teamRosterState(s,days){
+ const copy={...s,staff:s.staff||[],records:s.records||[],shifts:[...(s.shifts||[])]};
+ for(const m of new Set(days.map(d=>d.slice(0,7))))extendRecurring(copy,m);
+ return copy;
+}
+function teamShiftRows(s,day,slot){return rosterRows(s,day,slot).filter(sh=>nightCover(sh))}
+function teamSafeShift(s,sh){
+ return {person:rosterWorker(s,sh.person)?.name||sh.person,entry:sh.entry||(sh.slot==='Noche'?'19:00':''),exit:sh.exit||(sh.slot==='Noche'?'07:00':''),status:attendanceStatus(sh)==='Programada'?'Programada':'Asistió'};
+}
+function teamView(s,actor,week){
+ const start=teamWeek(week),end=superDateAdd(start,6),days=Array.from({length:7},(_,i)=>superDateAdd(start,i)),source=teamRosterState(s,days),o=s.operations||{},me=teamIdentity(s,actor),staff=teamStaff(s);
+ const calendar=days.map(day=>{
+  const events=(s.events||birthdaySeed).filter(e=>!e.hidden&&!e.deleted&&eventDate(e,+day.slice(0,4))===day).map(e=>({title:e.title,kind:e.kind}));
+  const holiday=holidays(+day.slice(0,4))[day];if(holiday&&!events.some(e=>e.title===holiday))events.push({title:holiday,kind:'Festivo'});
+  return {date:day,day:teamShiftRows(source,day,'Día').map(sh=>teamSafeShift(source,sh)),night:teamShiftRows(source,day,'Noche').map(sh=>teamSafeShift(source,sh)),events};
+ });
+ const owns=x=>me.admin||x.owner===actor?.id;
+ const activity=(o.teamActivities||[]).filter(x=>!x.archived&&x.date>=start&&x.date<=end).map(x=>({id:x.id,title:x.title,date:x.date,start:x.start,end:x.end,person:x.person,note:x.note,status:x.status,editable:owns(x)||!!me.person&&rosterSamePerson(s,me.person,x.person),canArchive:owns(x)}));
+ const indicators=(o.teamIndicators||[]).filter(x=>!x.archived&&x.date>=start&&x.date<=end).map(x=>({id:x.id,date:x.date,person:x.person,title:x.title,unit:x.unit,target:x.target,actual:x.actual,direction:x.direction,note:x.note,editable:owns(x)||!!me.person&&rosterSamePerson(s,me.person,x.person),canArchive:owns(x)}));
+ const requests=(o.teamShiftRequests||[]).filter(r=>['Pendiente','Ofrecida'].includes(r.status)||r.date>=superDateAdd(start,-30)).map(r=>({id:r.id,type:r.type,date:r.date,slot:r.slot,person:r.person,proposed:r.proposed,reason:r.reason,status:r.status,offers:r.offers||[],approvedPerson:r.approvedPerson||'',decision:r.decision||'',own:owns(r),canOffer:!me.admin&&!!me.person&&!rosterSamePerson(s,me.person,r.person)&&r.type==='Cobertura'&&['Pendiente','Ofrecida'].includes(r.status)&&(!r.proposed||rosterSamePerson(s,r.proposed,me.person))&&!r.offers?.some(p=>rosterSamePerson(s,p,me.person))&&r.date>=superNow().slice(0,10)}));
+ return {me,staff,week:start,end,calendar,activities:activity,indicators,requests};
+}
+function teamApply(s,action,d,actor,id,stamp){
+ const o=opsData(s),me=teamIdentity(s,actor),admin=me.admin,staff=teamStaff(s),today=superNow().slice(0,10);
+ const personNamed=v=>{const p=staff.find(x=>rosterSamePerson(s,x,v));requireValue(p,'Selecciona un colaborador activo.');return p};
+ const owner=x=>admin||x.owner===actor.id,assigned=x=>me.person&&rosterSamePerson(s,x.person,me.person);
+ const get=(arr,id)=>{const x=arr.find(r=>r.id===id);requireValue(x,'Registro no encontrado.');return x};
+ const taskPerson=()=>admin?(d.person==='Administración'?'Administración':personNamed(d.person)):(me.person||me.name);
+ const time=(v,optional=false)=>{if(!v&&optional)return '';requireValue(/^([01]\d|2[0-3]):[0-5]\d$/.test(v||''),'Revisa la hora.');return v};
+ if(action==='teamActivity'||action==='teamIndicator'){
+  const arr=action==='teamActivity'?(o.teamActivities??=[]):(o.teamIndicators??=[]),old=d.id?get(arr,d.id):null;
+  requireValue(!old||!old.archived&&(owner(old)||assigned(old)),'No puedes editar esta ficha.');
+  const date=opsDate(d.date),person=old&&!owner(old)?old.person:taskPerson(),title=opsRequireText(d.title,action==='teamActivity'?'Escribe la actividad.':'Escribe el indicador.',180);
+  let values={title,date,person,note:opsText(d.note,500)};
+  if(action==='teamActivity'){
+   const start=time(d.start,true),end=time(d.end,true);requireValue(!end||start&&end>=start,'La hora final debe ser posterior al inicio.');
+   requireValue(['Pendiente','En curso','Completada'].includes(d.status),'Selecciona el estado.');
+   Object.assign(values,{start,end,status:d.status});
+  }else{
+   const target=opsNumber(d.target,'Indica una meta numérica.',{zero:true}),actual=opsNumber(d.actual,'Indica un resultado válido.',{optional:true,zero:true});
+   requireValue(['Al menos','Como máximo'].includes(d.direction),'Selecciona el criterio de cumplimiento.');
+   Object.assign(values,{unit:opsRequireText(d.unit,'Indica la unidad del indicador.',40),target,actual,direction:d.direction});
+  }
+  if(old){Object.assign(old,values,{updatedAt:stamp.createdAt});return old.id}
+  arr.push({id,...values,owner:actor.id,createdAt:stamp.createdAt});return id;
+ }
+ if(action==='teamActivityArchive'||action==='teamIndicatorArchive'){
+  const arr=action==='teamActivityArchive'?(o.teamActivities||[]):(o.teamIndicators||[]),x=get(arr,d.id);requireValue(owner(x)&&!x.archived,'No puedes retirar esta ficha.');x.archived=true;x.archivedAt=stamp.createdAt;return x.id;
+ }
+ const arr=o.teamShiftRequests??=[];
+ if(action==='teamShiftRequest'){
+  const person=admin?personNamed(d.person):personNamed(me.person);
+  const day=opsDate(d.date),slot=d.slot;requireValue(day>=today,'Solicita turnos de hoy en adelante.');requireValue(['Día','Noche'].includes(slot)&&['Guardia','Cobertura'].includes(d.type),'Selecciona el tipo y turno.');
+  const roster=teamRosterState(s,[day]),rows=teamShiftRows(roster,day,slot),own=rows.find(x=>rosterSamePerson(s,person,x.person));
+  if(d.type==='Cobertura')requireValue(own&&attendanceStatus(own)==='Programada','Solo puedes solicitar cobertura de un turno tuyo pendiente de confirmar.');
+  else requireValue(!own,'Ya estás programado en ese turno.');
+  const proposed=d.type==='Cobertura'&&d.proposed?personNamed(d.proposed):'';requireValue(!proposed||!rosterSamePerson(s,proposed,person),'Selecciona a otra persona.');
+  requireValue(!arr.some(x=>x.date===day&&x.slot===slot&&rosterSamePerson(s,x.person,person)&&['Pendiente','Ofrecida'].includes(x.status)),'Ya existe una solicitud pendiente para ese turno.');
+  arr.push({id,type:d.type,date:day,slot,person,proposed,reason:opsText(d.reason,300),status:'Pendiente',offers:[],owner:actor.id,createdAt:stamp.createdAt});return id;
+ }
+ const r=get(arr,d.id);requireValue(['Pendiente','Ofrecida'].includes(r.status),'La solicitud ya fue resuelta.');
+ if(action==='teamShiftWithdraw'){requireValue(owner(r),'Solo la persona solicitante o administración puede cancelar.');r.status='Cancelada';return r.id}
+ if(action==='teamShiftOffer'){
+  requireValue(!admin&&r.type==='Cobertura'&&r.date>=today,'Esta cobertura no está disponible.');const p=personNamed(me.person);
+  requireValue(!rosterSamePerson(s,p,r.person)&&(!r.proposed||rosterSamePerson(s,p,r.proposed)),'Esta solicitud está dirigida a otra persona.');
+  const rows=teamShiftRows(teamRosterState(s,[r.date]),r.date,r.slot);requireValue(!rows.some(x=>rosterSamePerson(s,p,x.person)),'Ya tienes ese turno asignado.');
+  requireValue(!r.offers.some(n=>rosterSamePerson(s,n,p)),'Ya ofreciste cubrir este turno.');r.offers.push(p);r.status='Ofrecida';return r.id;
+ }
+ requireValue(action==='teamShiftDecision'&&admin,'Solo administración puede autorizar cambios de programación.');
+ requireValue(['Aprobada','Rechazada'].includes(d.status),'Selecciona una decisión.');const decision=opsText(d.note,300);
+ if(d.status==='Aprobada'){
+  requireValue(r.date>=today,'La fecha ya pasó. Revisa la asistencia en Nómina y guardias.');
+  const target=personNamed(r.type==='Guardia'?r.person:d.person),source=teamRosterState(s,[r.date]),rows=rosterRows(source,r.date,r.slot),occupied=rows.filter(nightCover);
+  const previous=r.type==='Cobertura'?occupied.find(x=>rosterSamePerson(s,x.person,r.person)):null;
+  requireValue(r.type!=='Cobertura'||previous&&attendanceStatus(previous)==='Programada'&&!calendarLinkedPaid(source,previous)&&!settlementForDay(source,previous),'La guardia original cambió o tiene pagos vinculados. Revísala en Nómina y guardias.');
+  requireValue(!rows.some(x=>rosterSamePerson(s,x.person,target)),'La persona elegida ya tiene un registro en ese turno. Revisa el calendario.');
+  requireValue(r.slot!=='Noche'||occupied.filter(x=>x!==previous).length===0,'Ya hay una persona programada para esa noche. Revisa primero el calendario.');
+  const p=rosterWorker(s,target);requireValue(p&&!p.archived&&p.active!==false,'Configura primero la ficha del colaborador en Personal y horarios.');
+  // Approval only alters the planned assignment using the existing payroll guardrails.
+  const working=structuredClone(s);extendRecurring(working,r.date.slice(0,7));
+  const shiftMode=r.slot==='Día'&&employment(p).mode==='Sueldo fijo'?'Quincenal':'Por día o guardia';
+  const amount=r.slot==='Noche'?Number(p.rate||(employment(p).mode==='Pago por guardia realizada'?employment(p).rate:0)||0):shiftMode==='Quincenal'?0:Number(p.daily||employment(p).rate||0);
+  requireValue(!settlementForDay(source,{person:target,date:r.date,slot:r.slot,payMode:shiftMode}), 'El periodo de la persona elegida ya está liquidado. Revisa la programación en Nómina y guardias.');
+  const changes=[];if(previous)changes.push({id:previous.id,person:previous.person,date:r.date,slot:r.slot,remove:true});
+  changes.push({person:target,date:r.date,slot:r.slot,attendance:'Programada',payMode:shiftMode,participation:r.type==='Cobertura'?'Suplente':'Eventual',dailyAmount:amount,entry:previous?.entry||(r.slot==='Noche'?'19:00':''),exit:previous?.exit||(r.slot==='Noche'?'07:00':''),affects:false,impact:0,note:'Solicitud de equipo autorizada'});
+  rosterAction(working,'rosterSave',{requestId:'team-'+r.id,date:r.date,slot:r.slot,attendanceV4:true,rows:changes,reason:'Solicitud de equipo autorizada'},actor.email);
+  // rosterSave replaces the state; keep only the roster changes plus our request update.
+  Object.assign(s,working);const saved=s.operations.teamShiftRequests.find(x=>x.id===r.id);saved.approvedPerson=target;saved.status=d.status;saved.decision=decision;saved.decidedAt=stamp.createdAt;return saved.id;
+ }
+ r.status=d.status;r.decision=decision;r.decidedAt=stamp.createdAt;return r.id;
+}
