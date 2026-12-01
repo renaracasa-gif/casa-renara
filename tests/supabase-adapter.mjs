@@ -159,15 +159,40 @@ await assert.rejects(codec.unpack(raw,'wrong test passphrase'),/Clave incorrecta
 const corrupt=new Uint8Array(raw.slice(0));corrupt[corrupt.length-1]^=1;
 await assert.rejects(codec.unpack(corrupt.buffer,pass),/Clave incorrecta/);
 const page=await call('/restaurar-adjuntos','token-owner');assert.equal(page.status,200);
-const html=await page.text();assert.match(html,/Recuperar adjuntos históricos/);
+const html=await page.text();assert.match(html,/Recuperar adjuntos históricos/);assert.match(html,/Recuperación directa \(sin favoritos\)/);assert.match(html,/Restaurar archivos identificados/);
 const transferScript=html.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[1];
 const nodes=new Map();const getNode=id=>{if(!nodes.has(id))nodes.set(id,{addEventListener(){}});return nodes.get(id)};
 vm.runInNewContext(transferScript,{TextEncoder,TextDecoder,URLSearchParams,document:{getElementById:getNode},fetch:async()=>j({total:0,present:0,missing:0})});
 const href=getNode('bookmarklet').href;assert(href.startsWith('javascript:'));
 new vm.Script(decodeURIComponent(href.slice('javascript:'.length)));
+// Exercise the direct-download UI against a fictitious file in a minimal DOM.
+function fakeNode(tag='div'){
+ return {tag,children:[],textContent:'',files:[],append(...children){this.children.push(...children)},replaceChildren(...children){this.children=[...children]},setAttribute(){},addEventListener(event,handler){this[event]=handler}};
+}
+const directNodes=new Map(),directNode=id=>{if(!directNodes.has(id))directNodes.set(id,fakeNode());return directNodes.get(id)};
+let directUploaded=false;
+vm.runInNewContext(transferScript,{
+ TextEncoder,TextDecoder,URLSearchParams,Uint8Array,crypto,confirm:()=>true,
+ document:{getElementById:directNode,createElement:fakeNode},
+ fetch:async(path,init)=>{
+  if(path==='/api/migration-attachments/list')return j({items:[{id:historicalId,name:'fictional.pdf',type:'application/pdf',present:directUploaded}]});
+  if(path==='/api/migration-attachments/status')return j({total:1,present:directUploaded?1:0,missing:directUploaded?0:1});
+  assert.equal(path,'/api/migration-attachments/'+historicalId);assert.equal(init.method,'POST');assert.equal(init.headers['x-renara-sha256'],await codec.hash(pdf));directUploaded=true;return j({status:'restored'});
+ }
+});
+await new Promise(resolve=>setImmediate(resolve));
+const directRow=directNode('direct-list').children[0];
+const download=directRow.children[2].children[0];
+assert.equal(download.href,'https://casa-renara-administracion.fabled-swift-0604.chatgpt.site/api/attachment/'+historicalId+'?download=1');
+const filePicker=directNode('direct-files');filePicker.files=[{name:historicalId+'.pdf',size:pdf.length,arrayBuffer:async()=>pdf.buffer}];
+await directNode('direct-bulk').click();
+assert(directUploaded);assert.match(directNode('direct-status').textContent,/Restaurados y verificados: 1/);
+
 assert.equal((await call('/restaurar-adjuntos','token-care')).status,403);
 assert.equal((await call('/api/migration-attachments/status',null)).status,401);
 assert.equal((await call('/api/migration-attachments/status','token-care')).status,403);
+assert.equal((await call('/api/migration-attachments/list',null)).status,401);
+assert.equal((await call('/api/migration-attachments/list','token-care')).status,403);
 const priorBody=row.body,priorRevision=row.rev;
 const restoredState=JSON.parse(priorBody);
 restoredState.records.push({id:'historical',attachment:{id:historicalId,name:'fictional.pdf',type:'application/pdf'}});
@@ -178,13 +203,16 @@ assert.equal((await call('/api/migration-attachments/'+missingId,'token-owner',a
 assert.equal((await call(target,'token-care',await headers(pdf),'POST',pdf)).status,403);
 assert.equal((await call(target,'token-owner',{...await headers(pdf),origin:'https://evil.example.test'},'POST',pdf)).status,403);
 assert.equal((await call(target,'token-owner',await headers(pdfOther),'POST',pdf)).status,400);
+const jpeg=new Uint8Array([255,216,255,217]);assert.equal((await call(target,'token-owner',await headers(jpeg),'POST',jpeg)).status,400);
 assert.deepEqual(await (await call('/api/migration-attachments/status','token-owner')).json(),{total:1,present:0,missing:1});
+assert.deepEqual(await (await call('/api/migration-attachments/list','token-owner')).json(),{items:[{id:historicalId,name:'fictional.pdf',type:'application/pdf',present:false}]});
 assert.deepEqual(await (await call(target,'token-owner',await headers(pdf),'POST',pdf)).json(),{status:'restored'});
 assert.deepEqual(await (await call(target,'token-owner',await headers(pdf),'POST',pdf)).json(),{status:'already'});
 const conflict=await call(target,'token-owner',await headers(pdfOther),'POST',pdfOther);
 assert.equal(conflict.status,409);assert.deepEqual(await conflict.json(),{status:'conflict'});
 assert.deepEqual([...new Uint8Array(await new Response((await bucket.get('attachment/'+historicalId)).body).arrayBuffer())],[...pdf]);
 assert.deepEqual(await (await call('/api/migration-attachments/status','token-owner')).json(),{total:1,present:1,missing:0});
+assert.deepEqual(await (await call('/api/migration-attachments/list','token-owner')).json(),{items:[{id:historicalId,name:'fictional.pdf',type:'application/pdf',present:true}]});
 assert.equal(row.body,stateBefore);assert.equal(row.rev,priorRevision);
 row={...row,body:priorBody};
 console.log('PASS authenticated historical attachment migration: encryption, corruption rejection, authorization, no overwrite, identity mapping and verified checksum.');
