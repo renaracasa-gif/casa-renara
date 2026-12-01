@@ -7,7 +7,7 @@ let row={id:1,rev:5,body:JSON.stringify({records:[{id:'private-test',amount:20}]
 const j=(v,status=200)=>Response.json(v,{status});
 const objects=new Map();
 let allRequests=[];
-let recoveryUsed=false, updatedPassword=null, recoveryLogout=false;
+let recoveryUsed=false, updatedPassword=null, recoveryLogout=false, invitedPassword=null;
 async function transport(input,init={}){
  const u=new URL(input);const method=init.method||'GET';const h=new Headers(init.headers);allRequests.push({path:u.pathname,method});
  if(u.pathname==='/auth/v1/verify'){
@@ -17,7 +17,7 @@ async function transport(input,init={}){
   recoveryUsed=true;return j({access_token:'recovery-test-token',expires_in:3600});
  }
  if(u.pathname==='/auth/v1/logout'){
-  assert.equal(method,'POST');assert.equal(h.get('authorization'),'Bearer recovery-test-token');assert.equal(u.searchParams.get('scope'),'local');
+  assert.equal(method,'POST');assert(['Bearer recovery-test-token','Bearer invite-test-token'].includes(h.get('authorization')));assert.equal(u.searchParams.get('scope'),'local');
   recoveryLogout=true;return new Response(null,{status:204});
  }
  if(u.pathname==='/auth/v1/user'){
@@ -25,6 +25,10 @@ async function transport(input,init={}){
   if(token==='Bearer recovery-test-token'){
    if(method==='PUT'){updatedPassword=JSON.parse(init.body).password;return j({id:'id-owner'});}
    return j({id:'id-owner',email:'owner@example.test',email_confirmed_at:'2000-01-01'});
+  }
+  if(token==='Bearer invite-test-token'){
+   if(method==='PUT'){invitedPassword=JSON.parse(init.body).password;return j({id:'id-care'});}
+   return j({id:'id-care',email:'care@example.test',email_confirmed_at:'2000-01-01'});
   }
   if(token==='Bearer token-owner')return j({id:'id-owner',email:'owner@example.test',email_confirmed_at:'2000-01-01'});
   if(token==='Bearer token-care')return j({id:'id-care',email:'care@example.test',email_confirmed_at:'2000-01-01'});
@@ -91,6 +95,19 @@ assert(match);assert(reset.headers.get('content-security-policy').includes("'non
 const fields={'recovery_token':{},'code-fields':{},'instructions':{}};const codeInputs=[{required:true},{required:true}];let cleared=false;
 vm.runInNewContext(match[2],{URLSearchParams,location:{hash:'#type=recovery&access_token=recovery-test-token&refresh_token=not-forwarded',pathname:'/reset-password',search:''},history:{replaceState:(...args)=>{assert.equal(args[2],'/reset-password');cleared=true}},document:{getElementById:k=>fields[k],querySelectorAll:()=>codeInputs}});
 assert(cleared);assert.equal(fields.recovery_token.value,'recovery-test-token');assert.equal(fields['code-fields'].hidden,true);assert(codeInputs.every(x=>x.disabled&&!x.required));
+// Invitation links use the same verified-user password endpoint as recovery.
+const loginHtml=await (await call('/login')).text();
+const loginScript=loginHtml.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[1];
+for (const type of ['invite','recovery']) {
+ let destination;
+ vm.runInNewContext(loginScript,{URLSearchParams,location:{hash:'#type='+type+'&access_token=example-session&refresh_token=not-forwarded',replace:v=>{destination=v}},history:{replaceState(){assert.fail('valid link lost')}}});
+ assert.equal(destination,'/reset-password#type='+type+'&access_token=example-session');
+}
+const inviteFields={'recovery_token':{},'code-fields':{},'instructions':{}};
+let inviteCleared=false;
+vm.runInNewContext(match[2],{URLSearchParams,location:{hash:'#type=invite&access_token=invite-test-token&refresh_token=not-forwarded',pathname:'/reset-password',search:''},history:{replaceState:(...a)=>{assert.equal(a[2],'/reset-password');inviteCleared=true}},document:{getElementById:k=>inviteFields[k],querySelectorAll:()=>[{required:true}]}});
+assert(inviteCleared);assert.equal(inviteFields.recovery_token.value,'invite-test-token');assert.match(inviteFields.instructions.textContent,/Invitación/);
+
 
 const recoveryForm=(extra={})=>new URLSearchParams({email:'owner@example.test',code:'123456',password:'placeholder-new-password',confirm:'placeholder-new-password',...extra});
 assert.equal((await call('/auth/recover',null,{'origin':'https://evil.example.test'},'POST',recoveryForm())).status,403);
@@ -105,6 +122,8 @@ assert(!recovered.headers.get('set-cookie').includes('recovery-test-token'));
 assert.equal(updatedPassword,'placeholder-new-password');assert.equal(recoveryLogout,true);
 assert.equal((await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm())).status,400);
 const standardLink=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({email:'',code:'',recovery_token:'recovery-test-token'}));assert.equal(standardLink.status,303);
+const inviteResponse=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({email:'',code:'',recovery_token:'invite-test-token'}));
+assert.equal(inviteResponse.status,303);assert.equal(inviteResponse.headers.get('location'),'/login?reset=1');assert.equal(invitedPassword,'placeholder-new-password');assert.match(inviteResponse.headers.get('set-cookie'),/Max-Age=0/);
 const invalidLink=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({email:'',code:'',recovery_token:'invalid-token'}));assert.equal(invalidLink.status,400);
 assert.match(await (await call('/login?reset=1')).text(),/Contraseña actualizada/);
 assert.deepEqual(JSON.parse(row.body),original);
