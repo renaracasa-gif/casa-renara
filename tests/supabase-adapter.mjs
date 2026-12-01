@@ -6,10 +6,25 @@ let row={id:1,rev:5,body:JSON.stringify({records:[{id:'private-test',amount:20}]
 const j=(v,status=200)=>Response.json(v,{status});
 const objects=new Map();
 let allRequests=[];
+let recoveryUsed=false, updatedPassword=null, recoveryLogout=false;
 async function transport(input,init={}){
  const u=new URL(input);const method=init.method||'GET';const h=new Headers(init.headers);allRequests.push({path:u.pathname,method});
+ if(u.pathname==='/auth/v1/verify'){
+  assert.equal(method,'POST');assert.equal(h.get('apikey'),env.SUPABASE_PUBLISHABLE_KEY);
+  const d=JSON.parse(init.body);assert.equal(d.type,'recovery');
+  if(d.email!=='owner@example.test'||d.token!=='123456'||recoveryUsed)return j({},400);
+  recoveryUsed=true;return j({access_token:'recovery-test-token',expires_in:3600});
+ }
+ if(u.pathname==='/auth/v1/logout'){
+  assert.equal(method,'POST');assert.equal(h.get('authorization'),'Bearer recovery-test-token');assert.equal(u.searchParams.get('scope'),'local');
+  recoveryLogout=true;return new Response(null,{status:204});
+ }
  if(u.pathname==='/auth/v1/user'){
   const token=h.get('authorization');
+  if(token==='Bearer recovery-test-token'){
+   if(method==='PUT'){updatedPassword=JSON.parse(init.body).password;return j({id:'id-owner'});}
+   return j({id:'id-owner',email:'owner@example.test',email_confirmed_at:'2000-01-01'});
+  }
   if(token==='Bearer token-owner')return j({id:'id-owner',email:'owner@example.test',email_confirmed_at:'2000-01-01'});
   if(token==='Bearer token-care')return j({id:'id-care',email:'care@example.test',email_confirmed_at:'2000-01-01'});
   if(token==='Bearer token-unknown')return j({id:'id-unknown',email:'unknown@example.test',email_confirmed_at:'2000-01-01'});
@@ -67,5 +82,21 @@ const care=await call('/api/ops/state','token-care');assert.equal(care.status,20
 const invalid=await call('/auth/login',null,{'origin':'https://evil.example.test'},'POST',new URLSearchParams({email:'owner@example.test',password:'placeholder-password'}));assert.equal(invalid.status,403);
 const login=await call('/auth/login',null,{'origin':'https://renara.example.test'},'POST',new URLSearchParams({email:'owner@example.test',password:'placeholder-password'}));assert.equal(login.status,303);assert.match(login.headers.get('set-cookie'),/HttpOnly; SameSite=Strict/);assert.equal(login.headers.get('location'),'/');
 assert.equal((await call('/auth/logout','token-owner',{'origin':'https://renara.example.test'},'POST')).headers.get('set-cookie').includes('Max-Age=0'),true);
+// Recovery page & one-time code exchange must not expose tokens, passwords, or create a login session.
+const reset=await call('/reset-password');assert.equal(reset.status,200);assert.match(await reset.text(),/Cambiar contraseña/);
+const recoveryForm=(extra={})=>new URLSearchParams({email:'owner@example.test',code:'123456',password:'placeholder-new-password',confirm:'placeholder-new-password',...extra});
+assert.equal((await call('/auth/recover',null,{'origin':'https://evil.example.test'},'POST',recoveryForm())).status,403);
+const beforeRecovery=allRequests.length;
+assert.equal((await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({confirm:'different-password'}))).status,400);
+assert.equal(allRequests.length,beforeRecovery);
+assert.equal((await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({code:'999999'}))).status,400);
+assert.equal(updatedPassword,null);
+const recovered=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm());
+assert.equal(recovered.status,303);assert.equal(recovered.headers.get('location'),'/login?reset=1');assert.match(recovered.headers.get('set-cookie'),/Max-Age=0/);
+assert(!recovered.headers.get('set-cookie').includes('recovery-test-token'));
+assert.equal(updatedPassword,'placeholder-new-password');assert.equal(recoveryLogout,true);
+assert.equal((await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm())).status,400);
+assert.match(await (await call('/login?reset=1')).text(),/Contraseña actualizada/);
+assert.deepEqual(JSON.parse(row.body),original);
 const oldRow=row;row=null;assert.equal((await call('/api/state','token-owner')).status,503);assert.equal(row,null);row=oldRow;
 console.log('PASS Supabase adapter: CAS, private object IO, token verification, rejected identity spoofing, role projection, CSRF, no automatic seed.');
