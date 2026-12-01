@@ -48,6 +48,16 @@ await assert.rejects(bucket.get('../forbidden'),/inválida/);
 const worker=createWorker({transport});
 const call=(path,token,extra={},method='GET',body)=>worker.fetch(new Request('https://renara.example.test'+path,{method,headers:{...extra,...(token?{cookie:'__Host-renara_session='+token}:{})},body}),env);
 assert.equal((await call('/')).status,303);
+const loginPage=await call('/login');
+assert.equal(loginPage.status,200);
+assert.equal(loginPage.headers.get('referrer-policy'),'same-origin');
+assert.match(await loginPage.text(),/method="post" action="\/auth\/login"/);
+for (const origin of [undefined,'null','https://evil.example.test']){
+ const headers=origin===undefined?{}:{origin};
+ assert.equal((await call('/auth/login',null,headers,'POST',new URLSearchParams({email:'owner@example.test',password:'placeholder-password'}))).status,403);
+ assert.equal((await call('/auth/logout','token-owner',headers,'POST')).status,403);
+}
+
 assert.equal((await call('/api/state',null,{'oai-authenticated-user-id':'forged','oai-authenticated-user-email':'owner@example.test'})).status,401);
 assert.equal((await call('/api/state','token-care',{'oai-authenticated-user-id':'forged','oai-authenticated-user-email':'owner@example.test'})).status,403);
 assert.equal((await call('/api/state','token-unknown')).status,403);
