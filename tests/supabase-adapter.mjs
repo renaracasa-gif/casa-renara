@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import {makeDB,makeBucket} from '../src/supabase-adapter.mjs';
 import {createWorker} from '../src/worker.mjs';
 const env={SUPABASE_URL:'https://project.example.test',SUPABASE_SERVICE_ROLE_KEY:'test-key',SUPABASE_PUBLISHABLE_KEY:'test-public',RENARA_ADMIN_EMAIL:'owner@example.test',ASSETS:{fetch:async()=>new Response('asset')}};
@@ -83,7 +84,14 @@ const invalid=await call('/auth/login',null,{'origin':'https://evil.example.test
 const login=await call('/auth/login',null,{'origin':'https://renara.example.test'},'POST',new URLSearchParams({email:'owner@example.test',password:'placeholder-password'}));assert.equal(login.status,303);assert.match(login.headers.get('set-cookie'),/HttpOnly; SameSite=Strict/);assert.equal(login.headers.get('location'),'/');
 assert.equal((await call('/auth/logout','token-owner',{'origin':'https://renara.example.test'},'POST')).headers.get('set-cookie').includes('Max-Age=0'),true);
 // Recovery page & one-time code exchange must not expose tokens, passwords, or create a login session.
-const reset=await call('/reset-password');assert.equal(reset.status,200);assert.match(await reset.text(),/Cambiar contraseña/);
+const reset=await call('/reset-password');assert.equal(reset.status,200);
+const resetHtml=await reset.text();assert.match(resetHtml,/Cambiar contraseña/);
+const match=resetHtml.match(/<script nonce="([^"]+)">([\s\S]+?)<\/script>/);
+assert(match);assert(reset.headers.get('content-security-policy').includes("'nonce-"+match[1]+"'"));
+const fields={'recovery_token':{},'code-fields':{},'instructions':{}};const codeInputs=[{required:true},{required:true}];let cleared=false;
+vm.runInNewContext(match[2],{URLSearchParams,location:{hash:'#type=recovery&access_token=recovery-test-token&refresh_token=not-forwarded',pathname:'/reset-password',search:''},history:{replaceState:(...args)=>{assert.equal(args[2],'/reset-password');cleared=true}},document:{getElementById:k=>fields[k],querySelectorAll:()=>codeInputs}});
+assert(cleared);assert.equal(fields.recovery_token.value,'recovery-test-token');assert.equal(fields['code-fields'].hidden,true);assert(codeInputs.every(x=>x.disabled&&!x.required));
+
 const recoveryForm=(extra={})=>new URLSearchParams({email:'owner@example.test',code:'123456',password:'placeholder-new-password',confirm:'placeholder-new-password',...extra});
 assert.equal((await call('/auth/recover',null,{'origin':'https://evil.example.test'},'POST',recoveryForm())).status,403);
 const beforeRecovery=allRequests.length;
@@ -96,6 +104,8 @@ assert.equal(recovered.status,303);assert.equal(recovered.headers.get('location'
 assert(!recovered.headers.get('set-cookie').includes('recovery-test-token'));
 assert.equal(updatedPassword,'placeholder-new-password');assert.equal(recoveryLogout,true);
 assert.equal((await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm())).status,400);
+const standardLink=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({email:'',code:'',recovery_token:'recovery-test-token'}));assert.equal(standardLink.status,303);
+const invalidLink=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({email:'',code:'',recovery_token:'invalid-token'}));assert.equal(invalidLink.status,400);
 assert.match(await (await call('/login?reset=1')).text(),/Contraseña actualizada/);
 assert.deepEqual(JSON.parse(row.body),original);
 const oldRow=row;row=null;assert.equal((await call('/api/state','token-owner')).status,503);assert.equal(row,null);row=oldRow;
