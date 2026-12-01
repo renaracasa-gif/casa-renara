@@ -72,6 +72,12 @@ export function makeBucket(env, transport=fetch) {
         method:'POST',headers:{...headers,'content-type':contentType,'cache-control':'private, no-store','x-upsert':'true'},body:data
       }));
     },
+    async putIfAbsent(key,data,options={}){
+      const contentType=options.httpMetadata?.contentType||'application/octet-stream';
+      await checked(await transport(base+'/'+path(key),{
+        method:'POST',headers:{...headers,'content-type':contentType,'cache-control':'private, no-store','x-upsert':'false'},body:data
+      }));
+    },
     async delete(key){
       path(key);
       await checked(await transport(base+'/'+bucket,{method:'DELETE',headers:{...headers,'content-type':'application/json'},body:JSON.stringify({prefixes:[key]})}));
