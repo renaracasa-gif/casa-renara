@@ -69,6 +69,24 @@ await assert.rejects(bucket.get('../forbidden'),/inválida/);
 const worker=createWorker({transport});
 const call=(path,token,extra={},method='GET',body)=>worker.fetch(new Request('https://renara.example.test'+path,{method,headers:{...extra,...(token?{cookie:'__Host-renara_session='+token}:{})},body}),env);
 assert.equal((await call('/')).status,303);
+// Keep recovery navigation same-origin, with the restrictive session cookie unchanged.
+const directRecovery=await call('/restaurar-adjuntos');assert.equal(directRecovery.status,303);
+assert.equal(directRecovery.headers.get('location'),'/login?next=%2Frestaurar-adjuntos');
+const recoveryLogin=await call('/login?next=%2Frestaurar-adjuntos');
+assert.match(await recoveryLogin.text(),/name="next" value="\/restaurar-adjuntos"/);
+const maliciousLogin=await call('/login?next=https%3A%2F%2Fevil.example.test');
+assert.match(await maliciousLogin.text(),/name="next" value="\/"/);
+const credentials={email:'owner@example.test',password:'placeholder-password'};
+const originHeaders={origin:'https://renara.example.test'};
+const recoveryRedirect=await call('/auth/login',null,originHeaders,'POST',new URLSearchParams({...credentials,next:'/restaurar-adjuntos'}));
+assert.equal(recoveryRedirect.status,303);assert.equal(recoveryRedirect.headers.get('location'),'/restaurar-adjuntos');assert.match(recoveryRedirect.headers.get('set-cookie'),/SameSite=Strict/);
+const maliciousRedirect=await call('/auth/login',null,originHeaders,'POST',new URLSearchParams({...credentials,next:'//evil.example.test'}));
+assert.equal(maliciousRedirect.headers.get('location'),'/');
+const retry=await call('/auth/login',null,originHeaders,'POST',new URLSearchParams({...credentials,password:'wrong',next:'/restaurar-adjuntos'}));
+assert.equal(retry.headers.get('location'),'/login?error=1&next=%2Frestaurar-adjuntos');
+const adminHtml=await (await call('/','token-owner')).text();assert.match(adminHtml,/href="\/restaurar-adjuntos">Recuperar adjuntos<\/a>/);
+const careHtml=await (await call('/','token-care')).text();assert(!careHtml.includes('href="/restaurar-adjuntos"'));
+
 const loginPage=await call('/login');
 assert.equal(loginPage.status,200);
 assert.equal(loginPage.headers.get('referrer-policy'),'same-origin');
