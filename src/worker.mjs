@@ -1,5 +1,6 @@
 import application from '../dist/server/index.js';
 import {makeDB,makeBucket,supabaseBase} from './supabase-adapter.mjs';
+import {attachmentTransfer} from './attachment-transfer.mjs';
 
 const cookieName='__Host-renara_session';
 function sessionCookie(token,maxAge){
@@ -91,6 +92,7 @@ export function createWorker({transport=fetch,core=application}={}){
       if(path.startsWith('/auth/'))return error('Ruta desconocida.',404);
       const user=await verifyUser(env,cookie(request),transport);
       if(!user)return path.startsWith('/api/')?error('Tu sesión expiró. Vuelve a iniciar sesión.',401):redirect('/login');
+      if(path==='/restaurar-adjuntos'||path.startsWith('/api/migration-attachments/'))return await attachmentTransfer(request,user,env,makeDB(env,transport),makeBucket(env,transport));
       // Ignore all identity headers supplied by the browser. Only a validated Supabase session
       // can create the trusted identity consumed by the existing server role checks.
       const headers=new Headers(request.headers);
