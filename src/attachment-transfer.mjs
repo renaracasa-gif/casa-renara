@@ -154,16 +154,111 @@ function initImport(codec,originalOrigin) {
     finally{button.disabled=false;}
   });
 }
+// Manual recovery is a fallback when browsers cannot save executable bookmarks.
+function initDirect(codec,originalOrigin) {
+  const $=id=>document.getElementById(id),list=$('direct-list'),status=$('direct-status'),bulk=$('direct-bulk');
+  let rows=[],busy=false;
+  function el(tag,txt){const e=document.createElement(tag);if(txt)e.textContent=txt;return e;}
+  async function send(row,file){
+    if(!file||!file.size||file.size>10000000)throw Error('El archivo debe ser JPG, PNG o PDF de hasta 10 MB.');
+    const bytes=new Uint8Array(await file.arrayBuffer()),type=codec.type(bytes);
+    if(!type)throw Error('El archivo no es JPG, PNG ni PDF.');
+    if(row.type&&['image/jpeg','image/png','application/pdf'].includes(row.type)&&row.type!==type)throw Error('El formato no coincide con el adjunto original.');
+    const received=await fetch('/api/migration-attachments/'+row.id,{method:'POST',headers:{'content-type':type,'x-renara-sha256':await codec.hash(bytes)},body:bytes,credentials:'same-origin'});
+    if(received.status===401)throw Error('Tu sesión expiró. Inicia sesión de nuevo desde esta misma página.');
+    const v=await received.json();
+    if(received.ok&&['restored','already'].includes(v.status))return;
+    if(v.status==='conflict')throw Error('Ya existe un archivo diferente; no se reemplazó.');
+    throw Error('No fue posible restaurar este archivo.');
+  }
+  function render(){
+    list.replaceChildren();
+    for(const [i,row] of rows.entries()){
+      const card=el('article');card.className='doc-row';
+      const label=el('strong','Adjunto '+(i+1)+' · '+row.name);
+      card.append(label,el('p',row.present?'Restaurado · disponible':'Pendiente de restaurar'));
+      if(!row.present){
+        const links=el('div');links.className='doc-actions';
+        const url=originalOrigin+'/api/attachment/'+encodeURIComponent(row.id)+'?download=1';
+        const download=el('a','Descargar original');download.href=url;download.target='_blank';download.rel='noopener noreferrer';download.className='download';
+        const copy=el('button','Copiar enlace');copy.type='button';copy.className='secondary';
+        copy.onclick=async()=>{try{await navigator.clipboard.writeText(url);status.textContent='Enlace copiado. Pégalo en la barra de direcciones de la pestaña de la aplicación original.';}catch{status.textContent='Usa el botón Descargar original; si se pide iniciar sesión, abre la aplicación original primero.';}};
+        links.append(download,copy);
+        const input=el('input');input.type='file';input.setAttribute('aria-label','Seleccionar archivo del adjunto '+(i+1));
+        const upload=el('button','Restaurar este adjunto');upload.type='button';upload.disabled=true;
+        input.onchange=()=>upload.disabled=!input.files?.length;
+        upload.onclick=async()=>{
+          if(busy||!input.files?.[0])return;
+          const file=input.files[0],matched=file.name.toLowerCase().includes(row.id)||(file.name===row.name&&rows.filter(r=>r.name===row.name).length===1);
+          const other=rows.find(r=>r.id!==row.id&&file.name.toLowerCase().includes(r.id));
+          if(other){status.textContent='Este archivo pertenece a otro adjunto de la lista. Selecciónalo en la fila correcta.';return;}
+          if(!matched&&!confirm('El nombre del archivo es diferente. Confirma que descargaste el documento correspondiente a este mismo adjunto.'))return;
+          busy=true;upload.disabled=true;status.textContent='Comprobando y restaurando adjunto '+(i+1)+'…';
+          try{await send(row,file);status.textContent='Adjunto '+(i+1)+' restaurado y verificado.';await refresh();}
+          catch(e){status.textContent=e?.message||'No se pudo restaurar.';upload.disabled=false;}
+          finally{busy=false;}
+        };
+        card.append(links,input,upload);
+      }
+      list.append(card);
+    }
+    if(!rows.length)list.append(el('p','No hay adjuntos registrados.'));
+    const present=rows.filter(r=>r.present).length;$('count').textContent='Registros con adjuntos: '+rows.length+' · Disponibles: '+present+' · Pendientes: '+(rows.length-present);
+    bulk.disabled=rows.every(r=>r.present);
+  }
+  async function refresh(){
+    try{const r=await fetch('/api/migration-attachments/list',{cache:'no-store',credentials:'same-origin'});
+      if(!r.ok)throw Error('No se pudo consultar la lista de adjuntos. Inicia sesión otra vez si es necesario.');
+      const v=await r.json();if(!Array.isArray(v.items))throw Error('No se pudo consultar la lista.');
+      rows=v.items;render();if(status.textContent.startsWith('Consultando'))status.textContent='Descarga los originales y selecciona los archivos en las filas correspondientes.';
+    }catch(e){status.textContent=e?.message||'No se pudo consultar la lista.';}
+  }
+  $('refresh').addEventListener('click',refresh);
+  bulk.addEventListener('click',async()=>{
+    if(busy)return;
+    const files=Array.from($('direct-files').files||[]);if(!files.length){status.textContent='Selecciona primero los archivos descargados.';return;}
+    const pending=rows.filter(r=>!r.present),assigned=new Map();let unmatched=0;
+    for(const file of files){
+      const ids=pending.filter(r=>file.name.toLowerCase().includes(r.id));
+      const names=rows.filter(r=>file.name===r.name);
+      const row=ids.length===1?ids[0]:names.length===1&&!names[0].present?names[0]:null;
+      if(!row||assigned.has(row.id)){unmatched++;continue;}
+      assigned.set(row.id,{row,file});
+    }
+    if(!assigned.size){status.textContent='No encontré coincidencias inequívocas. Usa el selector individual de cada fila.';return;}
+    if(!confirm('Se restaurarán '+assigned.size+' documentos identificados. No se sobrescribirán archivos existentes. ¿Continuar?'))return;
+    busy=true;bulk.disabled=true;let done=0,failed=0;
+    for(const {row,file} of assigned.values()){
+      status.textContent='Restaurando '+(done+failed+1)+' de '+assigned.size+'…';
+      try{await send(row,file);done++;}catch{failed++;}
+    }
+    status.textContent='Restaurados y verificados: '+done+' · Sin coincidencia: '+unmatched+' · Errores: '+failed+'.';
+    $('direct-files').value='';busy=false;await refresh();
+  });
+  refresh();
+}
 function page(){
   const nonce=crypto.randomUUID();
-  const script='const exportInOriginalSource='+JSON.stringify(exportInOriginal.toString())+';const makeArchiveCodecSource='+JSON.stringify('('+makeArchiveCodec.toString()+')')+';('+initImport.toString()+')(('+makeArchiveCodec.toString()+')(),'+JSON.stringify(ORIGINAL_ORIGIN)+');';
-  return new Response('<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Casa Renara · Recuperación de adjuntos</title><style>body{margin:0;background:#f3f5f0;color:#20382e;font:16px/1.55 system-ui}main{max-width:760px;margin:32px auto;padding:24px}section{background:white;padding:24px;border:1px solid #cdd5cd;border-radius:16px;margin:18px 0}h1,h2{font-family:Georgia,serif;font-weight:400}button,.bookmark{display:inline-block;background:#2b513d;color:white;padding:12px 16px;border:0;border-radius:8px;font:inherit;text-decoration:none}button{cursor:pointer}button:disabled{opacity:.6}input{display:block;max-width:100%;padding:10px;margin:7px 0 18px;border:1px solid #b8c6bc;border-radius:6px;font:inherit;box-sizing:border-box}a{color:#28523f}#status,#count{padding:12px;background:#edf4ed;border-radius:8px;overflow-wrap:anywhere}li{margin-bottom:8px}</style><main><a href="/">Volver a administración</a><h1>Recuperar adjuntos históricos</h1><p id="count" role="status">Consultando estado de los adjuntos...</p><button type="button" id="refresh">Actualizar estado</button><section><h2>1. Descargar desde la aplicación original</h2><ol><li>En Chrome, muestra la barra de favoritos con Ctrl + Mayús + B (en Mac: ⌘ + Mayús + B).</li><li>Arrastra este botón a la barra de favoritos; no le des clic todavía.</li></ol><p><a class="bookmark" id="bookmarklet" href="#">Recuperar adjuntos Renara</a></p><ol start="3"><li>Abre en otra pestaña la <a href="'+ORIGINAL_ORIGIN+'/" target="_blank" rel="noopener">aplicación original</a>, donde ya tienes sesión.</li><li>En la aplicación original, pulsa el favorito <strong>Recuperar adjuntos Renara</strong>. Elige una clave de respaldo nueva de al menos 12 caracteres y descarga el archivo cifrado.</li></ol><p>La herramienta únicamente realiza consultas, sin escribir datos en el sitio anterior.</p></section><section><h2>2. Restaurar en la aplicación nueva</h2><label>Archivo cifrado<input type="file" id="file" accept=".renara,application/octet-stream"></label><label>Clave de respaldo<input type="password" id="password" autocomplete="off" minlength="12"></label><button type="button" id="import">Restaurar y verificar adjuntos</button><p id="status" role="status" aria-live="polite">No se sobrescribirán archivos existentes.</p></section><p>Conserva el archivo cifrado y su clave de forma segura. No envíes el archivo ni la clave por chat.</p></main><script nonce="'+nonce+'">'+script+'</script></html>',{headers:{'content-type':'text/html;charset=utf-8','cache-control':'private, no-store','content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",'x-content-type-options':'nosniff','referrer-policy':'no-referrer'}});
+  const script='const exportInOriginalSource='+JSON.stringify(exportInOriginal.toString())+';const makeArchiveCodecSource='+JSON.stringify('('+makeArchiveCodec.toString()+')')+';('+initImport.toString()+')(('+makeArchiveCodec.toString()+')(),'+JSON.stringify(ORIGINAL_ORIGIN)+');('+initDirect.toString()+')(('+makeArchiveCodec.toString()+')(),'+JSON.stringify(ORIGINAL_ORIGIN)+');';
+  return new Response('<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Casa Renara · Recuperación de adjuntos</title><style>body{margin:0;background:#f3f5f0;color:#20382e;font:16px/1.55 system-ui}main{max-width:760px;margin:32px auto;padding:24px}section{background:white;padding:24px;border:1px solid #cdd5cd;border-radius:16px;margin:18px 0}h1,h2{font-family:Georgia,serif;font-weight:400}button,.bookmark{display:inline-block;background:#2b513d;color:white;padding:12px 16px;border:0;border-radius:8px;font:inherit;text-decoration:none}button{cursor:pointer}button:disabled{opacity:.6}input{display:block;max-width:100%;padding:10px;margin:7px 0 18px;border:1px solid #b8c6bc;border-radius:6px;font:inherit;box-sizing:border-box}a{color:#28523f}#status,#count{padding:12px;background:#edf4ed;border-radius:8px;overflow-wrap:anywhere}li{margin-bottom:8px}.doc-row{border:1px solid #d5ddd5;border-radius:12px;padding:16px;margin:12px 0}.doc-row strong{overflow-wrap:anywhere}.doc-row p{margin:6px 0 12px}.doc-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}.download{display:inline-block;background:#e3eee6;color:#214331;border:1px solid #aac2af;padding:10px 14px;border-radius:8px;font-weight:600;text-decoration:none}.secondary{background:white;color:#264e37;border:1px solid #a9b8ad}details{margin-top:18px}summary{cursor:pointer;font-weight:600;color:#28523f}#direct-status{padding:12px;background:#edf4ed;border-radius:8px}</style><main><a href="/">Volver a administración</a><h1>Recuperar adjuntos históricos</h1><p id="count" role="status">Consultando estado de los adjuntos...</p><button type="button" id="refresh">Actualizar estado</button><section><h2>Recuperación directa (sin favoritos)</h2><p>Abre primero la <a href="'+ORIGINAL_ORIGIN+'/" target="_blank" rel="noopener">aplicación original</a> en tu navegador habitual, donde ya tienes sesión. Después presiona <strong>Descargar original</strong> en cada documento pendiente. Si el enlace te pide iniciar sesión, usa Copiar enlace y pégalo en la pestaña del sitio original.</p><p>Luego selecciona todos los archivos descargados de una vez, o usa el selector de cada documento para restaurarlo en su registro exacto.</p><label>Seleccionar varios archivos descargados<input id="direct-files" type="file" multiple></label><button id="direct-bulk" type="button">Restaurar archivos identificados</button><p id="direct-status" role="status" aria-live="polite">Consultando documentos pendientes...</p><div id="direct-list"></div><p>Los archivos se guardan en el almacenamiento privado de Renara. No subas documentos al chat ni los compartas con terceros. No se modifican los registros originales.</p></section><details><summary>Opción adicional: respaldo cifrado mediante favorito</summary><section><h2>1. Descargar desde la aplicación original</h2><ol><li>En Chrome, muestra la barra de favoritos con Ctrl + Mayús + B (en Mac: ⌘ + Mayús + B).</li><li>Arrastra este botón a la barra de favoritos; no le des clic todavía.</li></ol><p><a class="bookmark" id="bookmarklet" href="#">Recuperar adjuntos Renara</a></p><ol start="3"><li>Abre en otra pestaña la <a href="'+ORIGINAL_ORIGIN+'/" target="_blank" rel="noopener">aplicación original</a>, donde ya tienes sesión.</li><li>En la aplicación original, pulsa el favorito <strong>Recuperar adjuntos Renara</strong>. Elige una clave de respaldo nueva de al menos 12 caracteres y descarga el archivo cifrado.</li></ol><p>La herramienta únicamente realiza consultas, sin escribir datos en el sitio anterior.</p></section><section><h2>2. Restaurar en la aplicación nueva</h2><label>Archivo cifrado<input type="file" id="file" accept=".renara,application/octet-stream"></label><label>Clave de respaldo<input type="password" id="password" autocomplete="off" minlength="12"></label><button type="button" id="import">Restaurar y verificar adjuntos</button><p id="status" role="status" aria-live="polite">No se sobrescribirán archivos existentes.</p></section></details><p>Conserva el archivo cifrado y su clave de forma segura. No envíes el archivo ni la clave por chat.</p></main><script nonce="'+nonce+'">'+script+'</script></html>',{headers:{'content-type':'text/html;charset=utf-8','cache-control':'private, no-store','content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",'x-content-type-options':'nosniff','referrer-policy':'no-referrer'}});
 }
 const result=(data,status=200)=>Response.json(data,{status,headers:{'cache-control':'private, no-store','x-content-type-options':'nosniff'}});
 export async function attachmentTransfer(request,user,env,db,bucket) {
   if(!env.RENARA_ADMIN_EMAIL||user.email!==env.RENARA_ADMIN_EMAIL.trim().toLowerCase())return result({error:'Acceso reservado a administración.'},403);
   const url=new URL(request.url),path=url.pathname;
   if(path==='/restaurar-adjuntos'&&request.method==='GET')return page();
+  if(path==='/api/migration-attachments/list'&&request.method==='GET'){
+    const row=await db.prepare('SELECT rev,body FROM caja WHERE id=1').first();
+    if(!row)return result({error:'No se pudo consultar el registro.'},503);
+    const state=JSON.parse(row.body),items=[];
+    const attachments=new Map(state.records.filter(r=>r?.attachment&&uuid.test(r.attachment.id)).map(r=>[r.attachment.id,r.attachment]));
+    for(const id of attachmentIds(state)){
+      const info=attachments.get(id),obj=await bucket.get('attachment/'+id);
+      items.push({id,name:typeof info?.name==='string'?info.name.slice(0,200):'Comprobante',type:typeof info?.type==='string'?info.type:'',present:!!obj});
+      if(obj){try{await obj.body?.cancel();}catch{}}
+    }
+    return result({items});
+  }
   if(path==='/api/migration-attachments/status'&&request.method==='GET'){
     const row=await db.prepare('SELECT rev,body FROM caja WHERE id=1').first();
     if(!row)return result({error:'No se pudo consultar el registro.'},503);
@@ -176,12 +271,14 @@ export async function attachmentTransfer(request,user,env,db,bucket) {
   if(!uuid.test(id))return result({error:'Identificador inválido.'},400);
   const row=await db.prepare('SELECT rev,body FROM caja WHERE id=1').first();
   if(!row)return result({error:'No se pudo consultar el registro.'},503);
-  if(!attachmentIds(JSON.parse(row.body)).includes(id))return result({status:'notReferenced'},404);
+  const state=JSON.parse(row.body);
+  if(!attachmentIds(state).includes(id))return result({status:'notReferenced'},404);
+  const originalType=state.records.find(r=>r?.attachment?.id===id)?.attachment?.type;
   const expected=request.headers.get('x-renara-sha256')||'';
   if(!/^[a-f0-9]{64}$/.test(expected)||Number(request.headers.get('content-length')||0)>maxFile)return result({error:'Archivo inválido.'},400);
   const data=new Uint8Array(await request.arrayBuffer()),codec=makeArchiveCodec();
   const contentType=codec.type(data);
-  if(!data.length||data.length>maxFile||!contentType||expected!==await codec.hash(data))return result({error:'El archivo no coincide con su suma de verificación o formato.'},400);
+  if(!data.length||data.length>maxFile||!contentType||(['image/jpeg','image/png','application/pdf'].includes(originalType)&&originalType!==contentType)||expected!==await codec.hash(data))return result({error:'El archivo no coincide con su suma de verificación o formato.'},400);
   const key='attachment/'+id;
   const check=async()=>{
     const o=await bucket.get(key);
