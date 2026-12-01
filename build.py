@@ -27,3 +27,17 @@ code=(p/'src/server.mjs').read_text()
 (p/'dist/client/roster-shared.js').write_text((p/'src/roster-shared.js').read_text())
 
 (p/'dist/client/payroll-v3.js').write_text((p/'src/payroll-v3.js').read_text())
+
+# Generate the standalone recovery client from authored source before the Worker bundler.
+transfer=(p/'src/attachment-transfer.mjs').read_text()
+def part(start,end):
+    return transfer.split(start,1)[1].split(end,1)[0].strip()
+codec='function makeArchiveCodec()'+part('function makeArchiveCodec()','export {makeArchiveCodec};')
+exporter='function exportInOriginal(codec,expectedOrigin)'+part('function exportInOriginal(codec,expectedOrigin)','function initImport(')
+importer='function initImport(codec,originalOrigin)'+part('function initImport(codec,originalOrigin)','// Manual recovery is a fallback')
+direct='function initDirect(codec,originalOrigin)'+part('function initDirect(codec,originalOrigin)','function escapeHtml(')
+origin=re.search(r"const ORIGINAL_ORIGIN='([^']+)';",transfer).group(1)
+client='const exportInOriginalSource='+json.dumps(exporter)+';const makeArchiveCodecSource='+json.dumps('('+codec+')')+';\n'
+client+='try{('+direct+')(('+codec+')(),'+json.dumps(origin)+');}catch(e){console.warn("Recover direct: browser enhancement unavailable");}\n'
+client+='try{('+importer+')(('+codec+')(),'+json.dumps(origin)+');}catch(e){console.warn("Recover archive: browser enhancement unavailable");}\n'
+(p/'dist/client/attachment-recovery-ui.js').write_text(client)
