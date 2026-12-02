@@ -138,9 +138,9 @@ function opsStock(p,asOf=superNow()){
  if(review||!lots.length||rule&&!projection)estimatedEnd=null;
  return {available,estimatedAvailable,expired,expiring,days,estimatedEnd,nextScheduled,dailyUse:rate??null,projectionAt:projection?.startedAt||null,projectionReview:review,reviewLots:projection?.reviewLots||[],status:!lots.length?'Sin conteo':review?'Por confirmar':effective<=0?'Agotado':effective<=p.minimum?'Por agotarse':'Disponible'};
 }
-function opsView(s,role,actor={role},week){
+function opsView(s,role,actor={role},week,indicatorMonth){
  const o=s.operations||{},admin=role==='Administración',manager=role==='Encargada',full=admin||manager;
- const team=teamView(s,actor,week);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],assets:[],assetResidents:[],stockEvents:[]};
+ const team=teamView(s,actor,week,indicatorMonth);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],assets:[],assetResidents:[],stockEvents:[]};
  const visiblePharmacy=(o.pharmacy||[]).filter(p=>opsVisiblePharmacy(s,p,admin));
  const requests=(o.requests||[]).filter(r=>(full||opsIsPharmacy(r))&&(admin||!r.pharmacyId||visiblePharmacy.some(p=>p.id===r.pharmacyId))).map(r=>{
   const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,quantity:r.quantity,unit:r.unit,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,addedToList:!!r.listId,depletionRecorded:!!r.depletionId};
@@ -342,7 +342,12 @@ function teamShiftRows(s,day,slot){return rosterRows(s,day,slot).filter(sh=>nigh
 function teamSafeShift(s,sh){
  return {person:rosterWorker(s,sh.person)?.name||sh.person,entry:sh.entry||(sh.slot==='Noche'?'19:00':''),exit:sh.exit||(sh.slot==='Noche'?'07:00':''),status:attendanceStatus(sh)==='Programada'?'Programada':'Asistió'};
 }
-function teamView(s,actor,week){
+function teamIndicatorMonth(value){
+ if(value==null||value==='')return superNow().slice(0,7);
+ requireValue(typeof value==='string'&&/^\d{4}-(0[1-9]|1[0-2])$/.test(value),'Selecciona un mes válido.');
+ return value;
+}
+function teamView(s,actor,week,indicatorMonth){
  const start=teamWeek(week),end=superDateAdd(start,6),days=Array.from({length:7},(_,i)=>superDateAdd(start,i)),source=teamRosterState(s,days),o=s.operations||{},me=teamIdentity(s,actor),staff=teamStaff(s);
  const calendar=days.map(day=>{
   const events=(s.events||birthdaySeed).filter(e=>!e.hidden&&!e.deleted&&eventDate(e,+day.slice(0,4))===day).map(e=>({title:e.title,kind:e.kind}));
@@ -351,9 +356,17 @@ function teamView(s,actor,week){
  });
  const owns=x=>me.admin||x.owner===actor?.id;
  const activity=(o.teamActivities||[]).filter(x=>!x.archived&&x.date>=start&&x.date<=end).map(x=>({id:x.id,title:x.title,date:x.date,start:x.start,end:x.end,person:x.person,note:x.note,status:x.status,editable:owns(x)||!!me.person&&rosterSamePerson(s,me.person,x.person),canArchive:owns(x)}));
- const indicators=(o.teamIndicators||[]).filter(x=>!x.archived&&x.date>=start&&x.date<=end).map(x=>({id:x.id,date:x.date,person:x.person,title:x.title,unit:x.unit,target:x.target,actual:x.actual,direction:x.direction,note:x.note,editable:owns(x)||!!me.person&&rosterSamePerson(s,me.person,x.person),canArchive:owns(x)}));
+ const month=teamIndicatorMonth(indicatorMonth);
+ const evaluator=x=>{
+  if(x.evaluator)return x.evaluator;
+  if(x.owner===actor?.id)return me.name;
+  const log=(o.audit||[]).find(a=>a.action==='teamIndicator'&&a.result===x.id&&a.actor?.id===x.owner);
+  if(log?.actor?.role==='Administración')return 'Administración';
+  return (o.access||[]).find(a=>a.email===log?.actor?.email)?.name||'Registro anterior';
+ };
+ const indicators=(o.teamIndicators||[]).filter(x=>!x.archived&&(indicatorMonth?x.date?.slice(0,7)===month:x.date>=start&&x.date<=end)).map(x=>({id:x.id,date:x.date,person:x.person,title:x.title,unit:x.unit,target:x.target,actual:x.actual,direction:x.direction,note:x.note,evaluator:evaluator(x),editable:owns(x),canArchive:owns(x)}));
  const requests=(o.teamShiftRequests||[]).filter(r=>['Pendiente','Ofrecida'].includes(r.status)||r.date>=superDateAdd(start,-30)).map(r=>({id:r.id,type:r.type,date:r.date,slot:r.slot,person:r.person,proposed:r.proposed,reason:r.reason,status:r.status,offers:r.offers||[],approvedPerson:r.approvedPerson||'',decision:r.decision||'',own:owns(r),canOffer:!me.admin&&!!me.person&&!rosterSamePerson(s,me.person,r.person)&&r.type==='Cobertura'&&['Pendiente','Ofrecida'].includes(r.status)&&(!r.proposed||rosterSamePerson(s,r.proposed,me.person))&&!r.offers?.some(p=>rosterSamePerson(s,p,me.person))&&r.date>=superNow().slice(0,10)}));
- return {me,staff,week:start,end,calendar,activities:activity,indicators,requests};
+ return {me,staff,week:start,end,calendar,activities:activity,indicators,indicatorMonth:month,requests};
 }
 function teamApply(s,action,d,actor,id,stamp){
  const o=opsData(s),me=teamIdentity(s,actor),admin=me.admin,staff=teamStaff(s),today=superNow().slice(0,10);
@@ -364,17 +377,22 @@ function teamApply(s,action,d,actor,id,stamp){
  const time=(v,optional=false)=>{if(!v&&optional)return '';requireValue(/^([01]\d|2[0-3]):[0-5]\d$/.test(v||''),'Revisa la hora.');return v};
  if(action==='teamActivity'||action==='teamIndicator'){
   const arr=action==='teamActivity'?(o.teamActivities??=[]):(o.teamIndicators??=[]),old=d.id?get(arr,d.id):null;
-  requireValue(!old||!old.archived&&(owner(old)||assigned(old)),'No puedes editar esta ficha.');
-  const date=opsDate(d.date),person=old&&!owner(old)?old.person:taskPerson(),title=opsRequireText(d.title,action==='teamActivity'?'Escribe la actividad.':'Escribe el indicador.',180);
+  requireValue(!old||!old.archived&&(owner(old)||(action==='teamActivity'&&assigned(old))),action==='teamIndicator'?'Solo quien registró el indicador o Administración puede editarlo.':'No puedes editar esta ficha.');
+  const date=opsDate(d.date),person=action==='teamIndicator'?(d.person===old?.person&&old?old.person:d.person==='Administración'?'Administración':personNamed(d.person)):(old&&!owner(old)?old.person:taskPerson()),title=opsRequireText(d.title,action==='teamActivity'?'Escribe la actividad.':'Escribe el indicador.',180);
   let values={title,date,person,note:opsText(d.note,500)};
   if(action==='teamActivity'){
    const start=time(d.start,true),end=time(d.end,true);requireValue(!end||start&&end>=start,'La hora final debe ser posterior al inicio.');
    requireValue(['Pendiente','En curso','Completada'].includes(d.status),'Selecciona el estado.');
    Object.assign(values,{start,end,status:d.status});
   }else{
-   const target=opsNumber(d.target,'Indica una meta numérica.',{zero:true}),actual=opsNumber(d.actual,'Indica un resultado válido.',{optional:true,zero:true});
+   requireValue(date<=today||old?.date===date,'La fecha de observación no puede ser futura.');
+   const target=opsNumber(d.target,'Indica cuánto se esperaba (meta numérica).',{zero:true}),actual=opsNumber(d.actual,'Indica cuánto sucedió realmente (resultado numérico).',{optional:!!old&&old.actual==null,zero:true});
+   const unit=opsRequireText(d.unit,'Indica cómo se mide el indicador.',40);
+   if(['%','porcentaje'].includes(normalized(unit)))requireValue(target<=100&&(actual==null||actual<=100),'El porcentaje debe estar entre 0 y 100.');
+   if(!old)values.note=opsRequireText(d.note,'Describe el hecho observado y un reconocimiento o una sugerencia concreta.',500);
    requireValue(['Al menos','Como máximo'].includes(d.direction),'Selecciona el criterio de cumplimiento.');
-   Object.assign(values,{unit:opsRequireText(d.unit,'Indica la unidad del indicador.',40),target,actual,direction:d.direction});
+   Object.assign(values,{unit,target,actual,direction:d.direction});
+   if(!old)values.evaluator=me.name;
   }
   if(old){Object.assign(old,values,{updatedAt:stamp.createdAt});return old.id}
   arr.push({id,...values,owner:actor.id,createdAt:stamp.createdAt});return id;

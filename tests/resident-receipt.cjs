@@ -12,19 +12,21 @@ vm.runInContext(`const cash=v=>new Intl.NumberFormat('es-MX',{style:'currency',c
  const state={residents:[{name:'Residente ficticio',day:1,start:'2026-09-28'},{name:'Otro residente',day:31,start:'2026-07-31'}],records:[],seq:23};
  const rec={id:'p1',kind:'Cobro',person:'Residente ficticio',payer:'Familiar de prueba',folio:'REN-TEST',date:'2026-11-27',category:'Mensualidad',period:'2026-12',amount:12000,account:'Efectivo',coverageStart:'2026-11-28',coverageEnd:'2026-12-27',coverageReason:'',concepts:[{category:'Mensualidad',amount:11500},{category:'Estudios de laboratorio',amount:500}],ref:'PRUEBA-001'};state.records.push(rec);`,c);
 const run=x=>vm.runInContext(x,c),eq=(x,y)=>assert.equal(run(x),y);
-eq('receiptRangeText(receiptCoverage(state,rec))','28/11/2026 a 28/12/2026');
+eq('receiptRangeText(receiptCoverage(state,rec))','28/11/2026 al 27/12/2026');
+eq("receiptRangeText(receiptCoverage(state,{...rec,coverageEnd:'2026-12-28'}))",'28/11/2026 al 27/12/2026');
+eq("receiptRangeText(receiptCoverage(state,{...rec,coverageEnd:'2026-12-28',coverageReason:'Excepción expresa'}))",'28/11/2026 al 28/12/2026');
 eq('rec.coverageEnd','2026-12-27'); // display migration is read only
-eq("receiptRangeText(receiptMonthlyDefault(state,{...rec,id:'new',period:'2027-01'}))",'28/12/2026 a 28/01/2027');
-eq("receiptRangeText(receiptMonthlyDefault(state,{kind:'Cobro',category:'Mensualidad',person:'Otro residente',period:'2027-02'}))",'31/01/2027 a 28/02/2027');
-eq("receiptRangeText(receiptMonthlyDefault(state,{kind:'Cobro',category:'Mensualidad',person:'Otro residente',period:'2027-03'}))",'28/02/2027 a 31/03/2027');
-eq("receiptRangeText(receiptCoverage(state,{...rec,coverageReason:'Prueba de excepción'}))",'28/11/2026 a 27/12/2026');
+eq("receiptRangeText(receiptMonthlyDefault(state,{...rec,id:'new',period:'2027-01'}))",'28/12/2026 al 27/01/2027');
+eq("receiptRangeText(receiptMonthlyDefault(state,{kind:'Cobro',category:'Mensualidad',person:'Otro residente',period:'2027-02'}))",'31/01/2027 al 27/02/2027');
+eq("receiptRangeText(receiptMonthlyDefault(state,{kind:'Cobro',category:'Mensualidad',person:'Otro residente',period:'2027-03'}))",'28/02/2027 al 30/03/2027');
+eq("receiptRangeText(receiptCoverage(state,{...rec,coverageReason:'Prueba de excepción'}))",'28/11/2026 al 27/12/2026');
 eq("receiptCoverage(state,{kind:'Cobro',category:'Laboratorio',person:rec.person,period:'2026-12'})",null);
-eq("receiptRangeText(receiptCoverage(state,{...rec,coverageStart:'',coverageEnd:'',coverage:'28/11/26 al 27/12/26'}))",'28/11/2026 a 28/12/2026');
+eq("receiptRangeText(receiptCoverage(state,{...rec,coverageStart:'',coverageEnd:'',coverage:'28/11/26 al 27/12/26'}))",'28/11/2026 al 27/12/2026');
 run(`const newId=apply(state,'record',{kind:'Cobro',category:'Mensualidad',period:'2027-03',person:'Otro residente',date:'2027-02-18',account:'Banco',payer:'Prueba',amount:1000,emit:true},'test');`);
-eq("state.records.find(x=>x.id===newId).coverage",'28/02/2027 a 31/03/2027');
+eq("state.records.find(x=>x.id===newId).coverage",'28/02/2027 al 30/03/2027');
 eq("state.records.find(x=>x.id===newId).date",'2027-02-18');
 eq("state.records.find(x=>x.id===newId).folio",'REN-0024');
-run(`const edited=apply(state,'receiptV2',{id:rec.id,date:rec.date,account:rec.account,payer:rec.payer,coverageStart:'2026-11-28',coverageEnd:'2026-12-28',concepts:rec.concepts,ref:rec.ref,note:'',reason:'Formato corregido'},'test');`);
+run(`const edited=apply(state,'receiptV2',{id:rec.id,date:rec.date,account:rec.account,payer:rec.payer,coverageStart:'2026-11-28',coverageEnd:'2026-12-27',concepts:rec.concepts,ref:rec.ref,note:'',reason:'Formato corregido'},'test');`);
 eq('state.records.length',2);eq('rec.amount',12000);eq('rec.folio','REN-TEST');eq('rec.ref','PRUEBA-001');
 (async()=>{
  const blob=await run('residentPaymentReceiptBlob(rec,state)');assert.equal(blob.type,'application/pdf');assert(blob.size>2000);
@@ -33,5 +35,5 @@ eq('state.records.length',2);eq('rec.amount',12000);eq('rec.folio','REN-TEST');e
  if(process.env.RENARA_SAMPLE_PDF)fs.writeFileSync(process.env.RENARA_SAMPLE_PDF,buffer);
  const long=await run("residentPaymentReceiptBlob({...rec,concepts:Array.from({length:8},(_,i)=>({category:'Concepto '+i,amount:1500})),receiptNote:'Nota de prueba '.repeat(40)},state)");
  c.pdfBuffer=Array.from(new Uint8Array(await long.arrayBuffer()));assert((await run('PDFLib.PDFDocument.load(new Uint8Array(pdfBuffer)).then(d=>d.getPageCount())'))>=2);
- console.log('PASS resident receipt: same folio and amount; due-to-due periods; year rollover, February, custom ranges, long breakdown; typical receipt one page');
+ console.log('PASS resident receipt: same folio and amount; non-overlapping monthly periods; year rollover, February, custom ranges, long breakdown; typical receipt one page');
 })().catch(e=>{console.error(e);process.exitCode=1});

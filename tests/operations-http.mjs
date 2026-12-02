@@ -172,3 +172,31 @@ for(const [n,position] of [[3,'Pasante'],[4,'Enfermera']]){
 const pendingAfter=JSON.parse(row.body);assert.equal(JSON.stringify(pendingAfter.records),pendingBefore);
 assert.equal(pendingAfter.operations.access.filter(a=>/^operator[34]@example\.test$/.test(a.email)).length,2);
 console.log('PASS two simultaneous pending staff batches, correct roles and preserved accounting');
+
+// Monthly peer feedback: any authorized collaborator can evaluate another active
+// person; only the original author or administration may change an evaluation.
+{
+assert.equal((await opSave(owner,'access',{name:'Colaboradora A',email:'peer@example.test',role:'Colaborador',staffName:'Colaboradora A',active:true})).status,200);
+const financialBeforeFeedback=JSON.stringify(JSON.parse(row.body).records);
+const feedback={person:'Colaboradora A',date:'2026-10-03',title:'Actividades grupales completadas durante el turno',unit:'actividades',target:5,actual:4,direction:'Al menos',note:'Completó 4 de 5. Preparar materiales antes del turno.',evaluator:'Identidad falsificada'};
+const first=await opSave('team@example.test','teamIndicator',feedback);assert.equal(first.status,200);const feedbackId=(await first.json()).id;
+const second=await opSave('peer@example.test','teamIndicator',{...feedback,person:'Operador prueba',date:'2026-10-25',actual:5,note:'Completó las cinco actividades.'});assert.equal(second.status,200);const secondId=(await second.json()).id;
+const prior=await opSave('team@example.test','teamIndicator',{...feedback,date:'2026-09-30'});assert.equal(prior.status,200);
+const monthState=async email=>(await (await call(email,'/api/ops/state?week=2026-12-15&indicatorMonth=2026-10')).json()).state.team;
+for(const email of ['team@example.test','peer@example.test','manager@example.test','care@example.test','owner@example.test']){
+ const t=await monthState(email);assert.equal(t.indicatorMonth,'2026-10');assert.equal(t.indicators.length,2);
+ const x=t.indicators.find(x=>x.id===feedbackId);assert.equal(x.person,'Colaboradora A');assert.equal(x.evaluator,'Operador prueba');assert.equal(x.actual,4);assert.equal(x.editable,['team@example.test','owner@example.test'].includes(email));assert(!('owner' in x));assert(!('email' in x));
+ assert.equal(t.indicators.find(x=>x.id===secondId).evaluator,'Colaboradora A');
+}
+assert.equal((await opSave('peer@example.test','teamIndicator',{...feedback,id:feedbackId,actual:5})).status,400);
+assert.equal((await opSave('peer@example.test','teamIndicatorArchive',{id:feedbackId})).status,400);
+assert.equal((await opSave('team@example.test','teamIndicator',{...feedback,person:'No existe'})).status,400);
+assert.equal((await opSave('team@example.test','teamIndicator',{...feedback,actual:''})).status,400);
+assert.equal((await opSave('team@example.test','teamIndicator',{...feedback,note:''})).status,400);
+assert.equal((await opSave('team@example.test','teamIndicator',{...feedback,unit:'%',actual:150})).status,400);
+assert.equal((await opSave('team@example.test','teamIndicator',{...feedback,id:feedbackId,actual:5})).status,200);
+assert.equal((await monthState('peer@example.test')).indicators.find(x=>x.id===feedbackId).actual,5);
+assert.equal(JSON.stringify(JSON.parse(row.body).records),financialBeforeFeedback);
+assert.equal((await call('team@example.test','/api/ops/state?indicatorMonth=invalid')).status,400);
+console.log('PASS monthly peer indicators: multiple authors, measurable outcomes, author-only editing, month filter, no finance changes');
+}
