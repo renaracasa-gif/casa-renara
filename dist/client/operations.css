@@ -3,3 +3,13 @@
 .ops .ops-week{margin:12px 0 14px}.ops .ops-team-calendar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.ops .ops-team-day{background:#fff;border:1px solid #dce1d6;border-radius:12px;padding:14px;min-width:0;overflow-wrap:anywhere}.ops .ops-team-day.ops-today{border-color:#52775d;box-shadow:inset 0 3px #52775d}.ops .ops-team-day h3{margin:0;font-size:19px}.ops .ops-team-slot{margin-top:11px;border-top:1px solid #e2e7de;padding-top:9px}.ops .ops-event{font-size:14px;background:#f4f0df;padding:7px 9px;border-radius:7px;margin-top:8px;color:#685c2b}.ops .ops-event span{font-weight:700}.ops .ops-indicator{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:12px 0}.ops .ops-indicator span{background:#edf5ef;padding:10px;border-radius:8px}.ops .ops-indicator strong{display:block}.ops .ops-team-day .ops-actions button{font-size:14px;padding:7px 10px;min-height:38px}@media(max-width:650px){.ops .ops-team-calendar{grid-template-columns:1fr}.ops .ops-week .ops-actions{width:100%}.ops .ops-week .ops-actions button{flex:1}.ops .ops-team-day .ops-actions{margin-bottom:0}}
 
 .ops .ops-kpi-intro{margin:14px 0 18px;line-height:1.48}.ops .ops-kpi-intro strong{display:block;font-size:18px;margin-bottom:6px}.ops .ops-month-label{text-transform:capitalize}.ops .ops-kpi-summary{margin-top:14px}.ops .ops-kpi-person{border:1px solid #dce1d6;border-radius:14px;padding:14px;background:#fff;min-width:0;overflow-wrap:anywhere}.ops .ops-kpi-person h3{margin:0 0 5px;font-size:21px}.ops .ops-kpi-person h4{font-size:15px;color:#2e543e;margin:17px 0 8px}.ops .ops-kpi-person .ops-item{margin:8px 0;background:#f8faf7}.ops .ops-feedback{white-space:pre-line;overflow-wrap:anywhere}.ops .ops-indicator-card .ops-row{align-items:flex-start;gap:10px;flex-wrap:wrap}.ops .ops-indicator-card .ops-badge{white-space:normal}.ops label input::placeholder,.ops label textarea::placeholder{color:#6b776c;opacity:.85}
+
+/* Evidence photos: use existing operational card styles and lazy-load private images. */
+.ops .ops-asset-photo-field{border:1px solid #dce1d6;border-radius:10px;padding:12px;min-width:0}
+.ops .ops-asset-photo-field p{font-size:.85rem;margin:5px 0}
+.ops .ops-asset-photo-field input[type=file]{box-sizing:border-box;width:100%;min-width:0;font-size:.9rem}
+.ops .ops-asset-photos{margin:10px 0}
+.ops .ops-asset-photo-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(125px,1fr));gap:10px;margin-top:10px}
+.ops .ops-asset-photo-grid figure{margin:0;min-width:0}
+.ops .ops-asset-photo-grid img{width:100%;height:120px;object-fit:contain;background:#f7f7f1;border:1px solid #dce1d6;border-radius:8px;display:block}
+.ops .ops-asset-photo-grid figcaption{font-size:.84rem;overflow-wrap:anywhere}
