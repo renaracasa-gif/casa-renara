@@ -1,7 +1,7 @@
 function planningAction(s,action,d,actor){
  const audit=(old)=>{const before={...old};delete before.history;return [...old.history||[],{before,actor,at:new Date().toISOString()}]};
  if(action==='issuePaymentReceipt'){
- const r=s.records.find(x=>x.id===d.id);requireValue(r&&r.kind==='Cobro','Selecciona un pago recibido.');
+ const r=s.records.find(x=>x.id===d.id);requireValue(r&&!r.voided&&r.kind==='Cobro','Selecciona un pago recibido.');
  requireValue(r.receiptStatus!=='Cancelado','Reemite el comprobante cancelado conservando su folio.');
  if(r.folio)return r.id;
  money(r.amount);date(d.date);requireValue(accounts.includes(d.account)&&d.payer?.trim()&&d.coverage?.trim(),'Completa fecha, cuenta, pagador y concepto cubierto.');
@@ -10,10 +10,17 @@ function planningAction(s,action,d,actor){
  s.seq=Math.max(s.seq||0,...s.records.map(x=>/^REN-\d+$/.test(x.folio||'')?Number(x.folio.slice(4)):0));
  r.folio='REN-'+String(s.seq=receiptNext(s)).padStart(4,'0');return r.id;
  }
+ if(action==='voidDuplicateResidentPayment'){
+ const r=s.records.find(x=>x.id===d.id),keep=s.records.find(x=>x.id===d.keepId);
+ requireValue(r&&keep&&!r.folio&&residentPaymentTwin(r,keep)&&r.date===keep.date&&r.account===keep.account,'El registro cambió o no es un duplicado sin folio. Revisa ambos movimientos.');
+ requireValue(!s.records.some(x=>!x.voided&&x.link===r.id)&&!!d.reason?.trim(),'Revisa los vínculos e indica el motivo.');
+ const history=audit(r);Object.assign(r,{voided:true,duplicateOf:keep.id,voidReason:d.reason.trim(),voidedAt:new Date().toISOString(),history});return r.id;
+ }
  if(action==='residentProfile'){
  const p=d.payment;
+ requireValue(!p||!d.oldName,'La ficha no registra pagos. Abre Ver cuenta para registrar o consultar el cobro.');
  if(p){requireValue(d.stayMode==='Mensual','El pago corresponde a una mensualidad.');money(p.amount);requireValue(/^\d{4}-(0[1-9]|1[0-2])$/.test(p.period)&&accounts.includes(p.account)&&p.payer?.trim(),'Completa mes, cuenta y pagador.');if(p.date)date(p.date);
- const name=d.oldName||d.name;requireValue(!s.records.some(r=>r.kind==='Cobro'&&r.person===name&&r.period===p.period&&r.amount===p.amount&&(r.date||'')===(p.date||'')&&r.category==='Mensualidad'),'Ya hay un pago igual. Conserva los pagos registrados o revisa el movimiento existente.');}
+ const name=d.oldName||d.name;requireValue(!s.records.some(r=>!r.voided&&r.kind==='Cobro'&&r.person===name&&r.period===p.period&&r.amount===p.amount&&(r.date||'')===(p.date||'')&&r.category==='Mensualidad'),'Ya hay un pago igual. Conserva los pagos registrados o revisa el movimiento existente.');}
  upgraded(s,'profile',d,actor);
  if(p)s.records.push({id:crypto.randomUUID(),kind:'Cobro',category:'Mensualidad',person:d.name.trim(),amount:p.amount,date:p.date||'',paymentDatePending:!p.date,period:p.period,account:p.account,payer:p.payer.trim(),coverage:'Mensualidad '+p.period.split('-').reverse().join('/'),actor,note:'Pago registrado desde la ficha del residente',attachment:d.attachment,folio:''});return true;
  }
