@@ -45,3 +45,18 @@ assert.equal(monthlyAt('2026-12-12','fee'),11000);
 assert.equal(monthlyAt('2026-12-12','lateCharge'),50);
 assert.equal(run(`residentMonthly(ledger,profile,'2027-01','2027-01-01').fee`),12000);
 console.log('PASS monthly partial balances, five full grace days, single 10% charge, mixed payments, idempotency, duplicate void/audit, undated payments, month rollovers, historical terms');
+
+// The visual state becomes red on the due date, even while no late fee is charged.
+const client=fs.readFileSync(path.join(root,'dist/client/residents.js'),'utf8');
+vm.runInContext(client.slice(0,client.indexOf('const residentCommands=')),ctx);
+const badge=(balance,date)=>run(`residentPaymentBadge(${JSON.stringify(balance)},'${date}')`);
+const unpaid={owes:500,d:'2026-12-01',lateUncertain:false};
+assert.equal(badge(unpaid,'2026-11-30'),'<span class="finance partial">En plazo</span>');
+assert.equal(badge(unpaid,'2026-12-01'),'<span class="finance unpaid">Pendiente</span>');
+assert.equal(badge(unpaid,'2026-12-06'),'<span class="finance unpaid">Pendiente</span>');
+assert.equal(badge(unpaid,'2026-12-07'),'<span class="finance unpaid">Pendiente</span>');
+assert.equal(badge({...unpaid,owes:0},'2026-12-07'),'<span class="finance paid">Pagado</span>');
+assert.equal(badge({...unpaid,owes:0,lateUncertain:true},'2026-12-07'),'<span class="finance unpaid">Pendiente</span>');
+assert.equal(badge({...unpaid,owes:0},'2026-11-30'),'<span class="finance paid">Pagado</span>');
+assert.equal(badge({...unpaid,owes:50},'2026-12-08'),'<span class="finance unpaid">Pendiente</span>');
+console.log('PASS resident payment colors: paid green, before due yellow, due and after red, unresolved surcharge remains pending');
