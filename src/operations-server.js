@@ -355,7 +355,7 @@ function teamView(s,actor,week,indicatorMonth){
   return {date:day,day:teamShiftRows(source,day,'Día').map(sh=>teamSafeShift(source,sh)),night:teamShiftRows(source,day,'Noche').map(sh=>teamSafeShift(source,sh)),events};
  });
  const owns=x=>me.admin||x.owner===actor?.id;
- const activity=(o.teamActivities||[]).filter(x=>!x.archived&&x.date>=start&&x.date<=end).map(x=>({id:x.id,title:x.title,date:x.date,start:x.start,end:x.end,person:x.person,note:x.note,status:x.status,editable:owns(x)||!!me.person&&rosterSamePerson(s,me.person,x.person),canArchive:owns(x)}));
+ const activity=(o.teamActivities||[]).filter(x=>!x.archived&&x.date>=start&&x.date<=end).map(x=>({id:x.id,title:x.title,date:x.date,start:x.start,end:x.end,person:x.person,note:x.note,objective:x.objective||'',photos:(x.photos||[]).map(({id,filename,at,bytes,contentType})=>({id,filename,at,bytes,contentType})),status:x.status,editable:owns(x)||!!me.person&&rosterSamePerson(s,me.person,x.person),canArchive:owns(x)}));
  const month=teamIndicatorMonth(indicatorMonth);
  const evaluator=x=>{
   if(x.evaluator)return x.evaluator;
@@ -383,7 +383,7 @@ function teamApply(s,action,d,actor,id,stamp){
   if(action==='teamActivity'){
    const start=time(d.start,true),end=time(d.end,true);requireValue(!end||start&&end>=start,'La hora final debe ser posterior al inicio.');
    requireValue(['Pendiente','En curso','Completada'].includes(d.status),'Selecciona el estado.');
-   Object.assign(values,{start,end,status:d.status});
+   Object.assign(values,{start,end,status:d.status,objective:d.objective===undefined?(old?.objective||''):opsText(d.objective,500)});
   }else{
    requireValue(date<=today||old?.date===date,'La fecha de observación no puede ser futura.');
    const target=opsNumber(d.target,'Indica cuánto se esperaba (meta numérica).',{zero:true}),actual=opsNumber(d.actual,'Indica cuánto sucedió realmente (resultado numérico).',{optional:!!old&&old.actual==null,zero:true});
