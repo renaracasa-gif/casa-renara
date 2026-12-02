@@ -91,24 +91,27 @@ async function staffDocumentRoute(req,env,s,row,db,u){
  return json({id:result,state:s,rev:row.rev+1});
 }
 // The photo namespace is independent of financial and employee attachments.
-// A photo is served only when it belongs to a visible, authorized asset.
+// A photo is served only when it belongs to a visible, authorized inventory or activity record.
 const assetPhotoLimit=5_000_000,assetPhotoMax=20,assetPhotosPerSave=5;
 function assetPhotoType(b){
  const type=staffDocFileType(b);if(type==='image/jpeg'||type==='image/png')return type;
  if(b.length>=12&&String.fromCharCode(...b.slice(0,4))==='RIFF'&&String.fromCharCode(...b.slice(8,12))==='WEBP')return 'image/webp';
  return '';
 }
-async function assetPhotoRoute(req,env,s,row,db,u,role){
- if(role==='Colaborador')return json({error:'No tienes acceso al inventario.'},403);
- const actor=opsActor(req,role),admin=role==='Administración',assets=s.operations?.assets||[],base='/api/ops/asset-photos',collection=u.pathname===base;
+async function evidencePhotoRoute(req,env,s,row,db,u,role,activity=false){
+ if(!activity&&role==='Colaborador')return json({error:'No tienes acceso al inventario.'},403);
+ const actor=opsActor(req,role),admin=role==='Administración',base=activity?'/api/ops/activity-photos':'/api/ops/asset-photos',collection=u.pathname===base;
+ const action=activity?'teamActivity':'assetSave',prefix=activity?'activity-photo/':'asset-photo/';
+ const records=()=>activity?(s.operations?.teamActivities||[]):(s.operations?.assets||[]);
+ const visible=a=>activity?!a.archived:opsAssetVisible(s,a,admin);
  const missing=()=>json({error:'Fotografía no encontrada.'},404);
  if(!env.BUCKET)return json({error:'Almacenamiento de fotografías no disponible.'},503);
  if(!collection&&req.method==='GET'){
   const ids=u.pathname.slice(base.length+1).split('/');if(ids.length!==2||!ids.every(staffDocUUID))return missing();
-  const [assetId,photoId]=ids,a=assets.find(x=>x.id===assetId);
-  if(!a||!opsAssetVisible(s,a,admin))return missing();
+  const [assetId,photoId]=ids,a=records().find(x=>x.id===assetId);
+  if(!a||!visible(a))return missing();
   const photo=(a.photos||[]).find(x=>x.id===photoId);if(!photo)return missing();
-  const obj=await env.BUCKET.get('asset-photo/'+assetId+'/'+photoId);if(!obj)return missing();
+  const obj=await env.BUCKET.get(prefix+assetId+'/'+photoId);if(!obj)return missing();
   return new Response(obj.body,{headers:{'content-type':photo.contentType,'content-disposition':(u.searchParams.has('download')?'attachment':'inline')+"; filename*=UTF-8''"+encodeURIComponent(photo.filename).replace(/[!'()*]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase()),'cache-control':'private, no-store, max-age=0','x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; sandbox",'referrer-policy':'no-referrer'}});
  }
  if(!collection||req.method!=='POST')return json({error:'Operación no permitida.'},405);
@@ -120,8 +123,8 @@ async function assetPhotoRoute(req,env,s,row,db,u,role){
  const reply=(id,revision)=>json({id,rev:revision,state:opsView(s,role,actor,week,indicatorMonth)});
  // Repeated requests after a lost response must not create duplicate assets or photos.
  if(prior){
-  const old=assets.find(x=>x.id===prior.result);
-  requireValue(prior.action==='assetSave'&&old&&(!d.id||d.id===old.id)&&opsAssetVisible(s,old,admin),'La operación no corresponde a esta ficha.');
+  const old=records().find(x=>x.id===prior.result);
+  requireValue(prior.action===action&&old&&(!d.id||d.id===old.id)&&visible(old),'La operación no corresponde a esta ficha.');
   return reply(old.id,row.rev);
  }
  if(form.get('rev')===null||!Number.isSafeInteger(rev)||rev!==row.rev)return json({error:'Los datos cambiaron. Actualiza y vuelve a intentar.'},409);
@@ -136,14 +139,14 @@ async function assetPhotoRoute(req,env,s,row,db,u,role){
  }
  // Apply the same permissions, field validation, and history as an ordinary asset edit.
  // No storage writes occur until asset validation and the total photo count pass.
- const id=opsApply(s,'assetSave',d,actor),a=s.operations.assets.find(x=>x.id===id);
- requireValue(a&&opsAssetVisible(s,a,admin)&&!a.archived,'No tienes permiso para modificar este inventario.');
+ const id=opsApply(s,action,d,actor),a=records().find(x=>x.id===id);
+ requireValue(a&&visible(a)&&!a.archived,'No tienes permiso para modificar esta ficha.');
  requireValue((a.photos||[]).length+prepared.length<=assetPhotoMax,'Cada ficha admite hasta 20 fotografías.');
  const uploaded=[];
  const cleanup=async()=>{for(const key of uploaded){try{await env.BUCKET.delete(key)}catch{}}};
  try{
   for(const {bytes,photo} of prepared){
-   const key='asset-photo/'+id+'/'+photo.id;
+   const key=prefix+id+'/'+photo.id;
    // Record the unique new key before the put so a partial storage failure can be cleaned up.
    uploaded.push(key);
    await env.BUCKET.put(key,bytes,{httpMetadata:{contentType:photo.contentType,cacheControl:'private, no-store'}});
@@ -186,7 +189,8 @@ export default {async fetch(req,env){
   if(!saved.meta.changes)return json({error:'Los datos cambiaron. Actualiza y vuelve a intentar.'},409);
   return json({id:result,rev:rev+1,state:opsView(s,role,opsActor(req,role),week,indicatorMonth)});
  }
- if(path==='/api/ops/asset-photos'||path.startsWith('/api/ops/asset-photos/'))return await assetPhotoRoute(req,env,s,row,db,u,role);
+ if(path==='/api/ops/asset-photos'||path.startsWith('/api/ops/asset-photos/'))return await evidencePhotoRoute(req,env,s,row,db,u,role);
+ if(path==='/api/ops/activity-photos'||path.startsWith('/api/ops/activity-photos/'))return await evidencePhotoRoute(req,env,s,row,db,u,role,true);
  if(role!=='Administración')return json({error:'Acceso reservado a administración.'},403);
  if(path==='/api/staff-documents'||path.startsWith('/api/staff-documents/'))return await staffDocumentRoute(req,env,s,row,db,u);
  if(path==='/api/archive'||path==='/api/original'){const key=path==='/api/archive'?'legacy/archive.json':'legacy/original.pdf';const obj=await env.BUCKET.get(key);return obj?new Response(obj.body,{headers:{'content-type':path==='/api/archive'?'application/json':'application/pdf','cache-control':'private, no-store','x-content-type-options':'nosniff'}}):json({error:'Archivo histórico pendiente de restauración.'},404);}
