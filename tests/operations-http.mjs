@@ -255,3 +255,59 @@ try{assert.equal((await postPhotos(owner,{...office,name:'Conflicto simulado'}))
 assert.equal(JSON.stringify(JSON.parse(row.body).records),finance);
 console.log('PASS inventory stationery, evidence creation and edits, protected scoped retrieval, retries, invalid file validation, archived permissions, storage failure and CAS rollback, no finance changes');
 }
+
+// Activity evidence is shared only with authenticated active staff; edits
+// use the existing author/assignee/admin rules and reuse private storage.
+{
+ const base='/api/ops/activity-photos',week='2026-12-15',date=week,member='team@example.test',other='manager@example.test';
+ const png=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jwZEAAAAASUVORK5CYII=','base64'));
+ const payload={title:'Taller de prueba',date,objective:'Practicar asociaciones y favorecer la convivencia',status:'Pendiente',note:'Materiales preparados'};
+ const finance=JSON.stringify(JSON.parse(row.body).records),revBefore=row.rev,sizeBefore=blobs.size;
+ const upload=(email,d,{revision=row.rev,requestId=crypto.randomUUID(),files=[{bytes:png,name:'prueba.png',type:'image/png'}],origin='https://renara.test'}={})=>{
+  const f=new FormData();f.append('data',JSON.stringify({...d,requestId}));f.append('rev',String(revision));
+  for(const a of files)f.append('photo',new Blob([a.bytes],{type:a.type}),a.name);
+  return worker.fetch(new Request('https://renara.test'+base+'?week='+week,{method:'POST',headers:{'oai-authenticated-user-id':'id-'+email,'oai-authenticated-user-email':email,origin},body:f}),env);
+ };
+ assert.equal((await upload('unknown@example.test',payload)).status,403);
+ assert.equal((await upload(member,payload,{origin:'https://other.test'})).status,403);
+ assert.equal((await upload(member,payload,{revision:revBefore-1})).status,409);
+ assert.equal((await upload(member,payload,{files:[{bytes:'<svg/>',type:'image/png',name:'not.png'}]})).status,400);
+ assert.equal((await upload(member,payload,{files:Array(6).fill({bytes:png,name:'p.png',type:'image/png'})})).status,400);
+ assert.equal((await upload(member,payload,{files:[{bytes:new Uint8Array(5_000_001),type:'image/png',name:'large.png'}]})).status,400);
+ assert.equal(row.rev,revBefore);assert.equal(blobs.size,sizeBefore);
+ const requestId=crypto.randomUUID(),res=await upload(member,payload,{requestId});
+ assert.equal(res.status,200,await res.clone().text());
+ const created=await res.json(),id=created.id,a=created.state.team.activities.find(x=>x.id===id);
+ assert.equal(a.objective,payload.objective);assert.equal(a.photos.length,1);assert(!('by' in a.photos[0]));
+ const first=a.photos[0].id,url=base+'/'+id+'/'+first;
+ for(const email of [owner,member,other,'care@example.test']){
+  const view=(await (await call(email,'/api/ops/state?week='+week)).json()).state;
+  const act=view.team.activities.find(x=>x.id===id);assert.equal(act.objective,payload.objective);assert.equal(act.photos[0].id,first);
+  const image=await call(email,url);assert.equal(image.status,200);assert.equal(image.headers.get('content-type'),'image/png');assert.match(image.headers.get('cache-control'),/private, no-store/);assert.deepEqual(new Uint8Array(await image.arrayBuffer()),png);
+ }
+ assert.equal((await call('unknown@example.test',url)).status,403);assert.equal((await worker.fetch(new Request('https://renara.test'+url),env)).status,403);
+ assert.match((await call(member,url+'?download=1')).headers.get('content-disposition'),/^attachment/);
+ assert.equal((await call(owner,'/api/ops/asset-photos/'+id+'/'+first)).status,404);
+ const retry=await upload(member,payload,{requestId,revision:revBefore});assert.equal(retry.status,200);assert.equal((await retry.json()).id,id);assert.equal(blobs.size,sizeBefore+1);
+ assert.equal((await upload(other,{...payload,id,objective:'Edición ajena'})).status,400);assert.equal(blobs.size,sizeBefore+1);
+ // An old client that omits the new objective should not erase it.
+ const {objective,...oldClient}=payload;
+ assert.equal((await opSave(member,'teamActivity',{...oldClient,id,status:'Completada'})).status,200);
+ let saved=JSON.parse(row.body).operations.teamActivities.find(x=>x.id===id);
+ assert.equal(saved.objective,objective);assert.equal(saved.photos.length,1);
+ const updated=await upload(member,{...payload,id,objective:'Objetivo actualizado',status:'Completada'});assert.equal(updated.status,200);
+ saved=JSON.parse(row.body).operations.teamActivities.find(x=>x.id===id);assert.equal(saved.objective,'Objetivo actualizado');assert.equal(saved.photos.length,2);assert.equal(saved.photos[0].id,first);
+ const oldRecord=JSON.parse(row.body).operations.teamActivities.find(x=>x.title==='Actividad de prueba');
+ assert.equal((await upload(owner,{...payload,id:oldRecord.id,person:oldRecord.person})).status,200);
+ const assigned=await opSave(owner,'teamActivity',{...payload,person:'Operador prueba'});assert.equal(assigned.status,200);
+ const assignedId=(await assigned.json()).id;
+ assert.equal((await upload(member,{...payload,id:assignedId})).status,200);
+ const previousSize=blobs.size,previousRev=row.rev,oldPut=env.BUCKET.put;let attempts=0;
+ env.BUCKET.put=async(...args)=>{if(++attempts===2)throw Error('simulated failure');return oldPut(...args)};
+ try{assert.equal((await upload(member,{...payload,title:'Fallo simulado'},{files:Array(2).fill({bytes:png,name:'test.png',type:'image/png'})})).status,503);assert.equal(blobs.size,previousSize);assert.equal(row.rev,previousRev);}finally{env.BUCKET.put=oldPut}
+ env.BUCKET.put=async(...args)=>{await oldPut(...args);row={...row,rev:row.rev+1}};
+ try{assert.equal((await upload(member,{...payload,title:'Conflicto simulado'})).status,409);assert.equal(blobs.size,previousSize);assert(!JSON.parse(row.body).operations.teamActivities.some(x=>x.title==='Conflicto simulado'));}finally{env.BUCKET.put=oldPut}
+ assert.equal((await opSave(member,'teamActivityArchive',{id})).status,200);assert.equal((await call(owner,url)).status,404);assert.equal((await call(member,url)).status,404);assert.equal((await upload(member,{...payload,id})).status,400);
+ assert.equal(JSON.stringify(JSON.parse(row.body).records),finance);
+ console.log('PASS shared activity objectives and private evidence, author/assignee/admin editing, backwards compatibility, retry and storage rollback, archived privacy, no finance changes');
+}
