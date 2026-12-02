@@ -59,10 +59,22 @@ function upgraded(s,action,d,actor){
  if(action==='profile'){
  const resident=d.type==='resident',list=resident?s.residents:s.staff,name=d.name?.trim();requireValue(name,'Indica el nombre.');
  const item=list.find(x=>x.name===d.oldName);requireValue(!d.oldName||item,'La ficha cambió.');requireValue(!list.some(x=>x!==item&&normalized(x.name)===normalized(name)),'Ya existe ese nombre.');
- if(resident){if(item&&(Number(item.fee)!==Number(d.fee)||item.day!==d.day||item.start!==d.start||item.stayMode!==d.stayMode))preserveResidentTerms(item,new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City'}).format(new Date()));requireValue(['Mensual','Por día'].includes(d.stayMode||'Mensual'),'Modalidad inválida.');money(d.dailyRate||0,true);money(d.fee,true);date(d.start);requireValue(Number.isInteger(d.day)&&d.day>=1&&d.day<=31,'Revisa el día de pago.');const ins=d.enrollment;requireValue(['Cobrada en plazos','Condonada','Sin definir'].includes(ins.mode),'Revisa inscripción.');money(ins.amount,ins.mode!=='Cobrada en plazos');requireValue(Number.isInteger(ins.parts)&&ins.parts>=1&&ins.parts<=120,'Revisa los plazos.');
- const charge=s.charges.find(x=>x.person===(item?.name||name)&&x.category==='Inscripción');
- if(charge){charge.amount=ins.mode==='Cobrada en plazos'?ins.amount:0;charge.note=ins.note;charge.parts=ins.parts;}
- else if(ins.mode!=='Sin definir')s.charges.push({id:crypto.randomUUID(),person:name,category:'Inscripción',period:'',date:d.start,amount:ins.mode==='Condonada'?0:ins.amount,note:ins.note,parts:ins.parts});
+ if(resident){if(item&&(Number(item.fee)!==Number(d.fee)||item.day!==d.day||item.start!==d.start||item.stayMode!==d.stayMode))preserveResidentTerms(item,new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City'}).format(new Date()));requireValue(['Mensual','Por día'].includes(d.stayMode||'Mensual'),'Modalidad inválida.');money(d.dailyRate||0,true);money(d.fee,true);date(d.start);requireValue(Number.isInteger(d.day)&&d.day>=1&&d.day<=31,'Revisa el día de pago.');const raw=d.enrollment;requireValue(raw&&['Pagada','Cobrada en plazos','Condonada','Sin definir'].includes(raw.mode),'Revisa inscripción.');
+ money(raw.amount,raw.mode!=='Cobrada en plazos');requireValue(Number.isInteger(raw.parts)&&raw.parts>=1&&raw.parts<=120,'Revisa los plazos.');
+ const prior=residentEnrollment(s,item||{name}),charges=s.charges.filter(x=>x.person===(item?.name||name)&&x.category==='Inscripción');
+ const ins={mode:raw.mode,amount:raw.mode==='Cobrada en plazos'?raw.amount:raw.mode==='Pagada'?(raw.amount||Math.max(prior.amount,prior.paid,prior.charged)):0,parts:raw.mode==='Cobrada en plazos'?raw.parts:1,note:String(raw.note||'').trim()};
+ if(ins.mode==='Pagada')requireValue(ins.amount>=prior.paid,'El importe de inscripción no puede ser menor que los abonos registrados.');
+ // Marking an enrollment paid is a historical status, not a new receipt.
+ // Do not remove or zero historical charges or receipts when the status changes.
+ if(ins.mode==='Cobrada en plazos'){
+  requireValue(ins.amount>=prior.paid,'El importe de inscripción no puede ser menor que los abonos registrados.');
+  if(charges.length===1){const c=charges[0];if(c.amount!==ins.amount||c.note!==ins.note||c.parts!==ins.parts)change(c,{amount:ins.amount,note:ins.note,parts:ins.parts});}
+  else if(!charges.length)s.charges.push({id:crypto.randomUUID(),person:name,category:'Inscripción',period:'',date:d.start,amount:ins.amount,note:ins.note,parts:ins.parts});
+ }else if(ins.mode==='Condonada'&&!charges.length)s.charges.push({id:crypto.randomUUID(),person:name,category:'Inscripción',period:'',date:d.start,amount:0,note:ins.note,parts:1});
+ if(item&&JSON.stringify(item.enrollment||{mode:prior.mode,amount:prior.amount,parts:prior.parts,note:prior.note})!==JSON.stringify(ins)){
+  item.enrollmentHistory=[...(item.enrollmentHistory||[]),{before:{mode:prior.mode,amount:prior.amount,parts:prior.parts,note:prior.note},actor,at:new Date().toISOString()}];
+ }
+ d={...d,enrollment:ins};
  }else{money(d.base,true);money(d.rate,true);}
  if(item&&item.name!==name){const previous=item.name;
  for(const r of s.records)if((resident?r.kind==='Cobro':r.kind==='Nómina')&&r.person===previous)r.person=name;

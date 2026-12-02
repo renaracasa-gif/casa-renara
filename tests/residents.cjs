@@ -60,3 +60,41 @@ assert.equal(badge({...unpaid,owes:0,lateUncertain:true},'2026-12-07'),'<span cl
 assert.equal(badge({...unpaid,owes:0},'2026-11-30'),'<span class="finance paid">Pagado</span>');
 assert.equal(badge({...unpaid,owes:50},'2026-12-08'),'<span class="finance unpaid">Pendiente</span>');
 console.log('PASS resident payment colors: paid green, before due yellow, due and after red, unresolved surcharge remains pending');
+
+// Enrollment status is not a payment; separately tracked charges and real receipts
+// retain their IDs, amounts and folios, including historical liquidations.
+run(`globalThis.enrollLedger={residents:[],records:[],charges:[],seq:33};globalThis.ep={...d,name:'Inscripción prueba',payment:null,enrollment:{mode:'Pagada',amount:0,parts:1,note:'Liquidada antes de registrar'}};apply(enrollLedger,'residentProfile',ep,'test');`);
+const er=expr=>run(`residentEnrollment(enrollLedger,enrollLedger.residents[0]).${expr}`);
+assert.equal(er('status'),'Pagada');assert.equal(er('remaining'),0);assert.equal(er('amount'),0);
+assert.equal(run('enrollLedger.records.length'),0);assert.equal(run('enrollLedger.charges.length'),0);assert.equal(run('enrollLedger.seq'),33);
+run(`globalThis.updateIns=(enrollment)=>apply(enrollLedger,'residentProfile',{...ep,oldName:ep.name,enrollment},'test');updateIns({mode:'Sin definir',amount:0,parts:1,note:''});`);
+assert.equal(er('status'),'Por definir');assert.equal(er('remaining'),null);
+assert.throws(()=>run(`updateIns({mode:'Cobrada en plazos',amount:0,parts:3,note:''})`),/importe/);
+run(`updateIns({mode:'Cobrada en plazos',amount:1500,parts:3,note:''});globalThis.enrollCharge=enrollLedger.charges[0].id;`);
+assert.equal(er('status'),'En plazos');assert.equal(er('remaining'),1500);assert.equal(run('enrollLedger.charges.length'),1);
+run(`enrollLedger.records.push({id:'historical-installment',kind:'Cobro',person:ep.name,amount:1000,concepts:[{category:'Mensualidad',amount:500},{category:'Inscripción',amount:500}],folio:'REN-0033'},{id:'void',kind:'Cobro',person:ep.name,amount:500,category:'Inscripción',voided:true});`);
+assert.equal(er('paid'),500);assert.equal(er('remaining'),1000);
+const savedRecords=run('JSON.stringify(enrollLedger.records)');
+run(`updateIns({mode:'Pagada',amount:0,parts:1,note:'Liquidada históricamente'});`);
+assert.equal(er('status'),'Pagada');assert.equal(er('remaining'),0);assert.equal(er('amount'),1500);assert.equal(er('paid'),500);
+assert.equal(run('JSON.stringify(enrollLedger.records)'),savedRecords);
+assert.equal(run('enrollLedger.charges[0].id'),run('enrollCharge'));assert.equal(run('enrollLedger.charges[0].amount'),1500);assert.equal(run('enrollLedger.seq'),33);
+run(`updateIns({mode:'Cobrada en plazos',amount:1500,parts:3,note:''});enrollLedger.records.push({id:'second',kind:'Cobro',person:ep.name,category:'Inscripción',amount:1000});`);
+assert.equal(er('status'),'Pagada');assert.equal(er('mode'),'Cobrada en plazos');assert.equal(er('remaining'),0);
+assert.equal(run('enrollLedger.charges.length'),1);assert.equal(run('enrollLedger.charges[0].id'),run('enrollCharge'));
+const before=run('JSON.stringify(enrollLedger)');
+assert.throws(()=>run(`updateIns({mode:'Cobrada en plazos',amount:1000,parts:2,note:''})`),/abonos registrados/);
+assert.equal(run('JSON.stringify(enrollLedger)'),before);
+run(`updateIns({mode:'Condonada',amount:0,parts:1,note:'Exención'});`);
+assert.equal(er('status'),'Condonada');assert.equal(er('remaining'),0);assert.equal(run('enrollLedger.charges[0].amount'),1500);
+assert.equal(run(`residentEnrollment({charges:[{person:'Anterior',category:'Inscripción',amount:1500,parts:3}],records:[]},{name:'Anterior'}).status`),'En plazos');
+const enhanced=fs.readFileSync(path.join(root,'dist/client/enhanced.js'),'utf8');
+ctx.esc=x=>String(x??'');ctx.cash=n=>'$'+n;ctx.label=(t,h)=>t+h;
+vm.runInContext(enhanced.slice(enhanced.indexOf('function enrollInfo('),enhanced.indexOf('function renderEnhanced()')),ctx);
+const options=run("enrollmentOptions('Pagada')");
+for(const text of ['Por definir','Pagada','En plazos','Condonada'])assert(options.includes('>'+text+'</option>'));
+assert(options.includes('value="Pagada" selected'));
+assert.equal(run("JSON.stringify(enrollmentPayload({mode:'Pagada',amount:'',note:'Pago anterior'}))"),JSON.stringify({mode:'Pagada',amount:0,parts:1,note:'Pago anterior'}));
+assert.equal(run("enrollmentBadge({status:'Pagada'})"),'<span class="finance paid">Pagada</span>');
+assert.equal(run("enrollmentBadge({status:'En plazos'})"),'<span class="finance partial">En plazos</span>');
+console.log('PASS enrollment status: paid, undefined, installments, waived; historical charges and receipts preserved; automatic completion, voided payments excluded, UI labels and safe folios');

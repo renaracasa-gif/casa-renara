@@ -52,6 +52,22 @@ function receiptRangeText(range){return range?receiptFullDate(range.start)+' al 
 
 function incomePart(r,category){if(r.voided)return 0;return r.concepts?.length?moneyTotal(r.concepts.filter(x=>x.category===category)):r.category===category?r.amount||0:0}
 
+// Enrollment is a contract/status, separate from actual cash receipts.
+// Existing stored modes remain compatible. Reading status never changes the ledger.
+function residentEnrollment(s,r){
+ const charges=(s.charges||[]).filter(x=>x.person===r?.name&&x.category==='Inscripción');
+ const charged=centsRound(charges.reduce((n,x)=>n+(Number(x.amount)||0),0));
+ const paid=centsRound((s.records||[]).filter(x=>x.kind==='Cobro'&&x.person===r?.name&&!x.voided).reduce((n,x)=>n+incomePart(x,'Inscripción'),0));
+ const base=r?.enrollment||{mode:charges.length?(charged?'Cobrada en plazos':'Condonada'):'Sin definir',amount:charged,parts:charges[0]?.parts||1,note:charges[0]?.note||''};
+ const mode=['Pagada','Cobrada en plazos','Condonada','Sin definir'].includes(base.mode)?base.mode:'Sin definir';
+ const amount=mode==='Pagada'?Math.max(Number(base.amount)||charged,paid):mode==='Cobrada en plazos'?(Number(base.amount)||charged):0;
+ const parts=mode==='Cobrada en plazos'?(Number(base.parts)||1):1;
+ const remaining=mode==='Cobrada en plazos'&&amount>0?centsRound(Math.max(0,amount-paid)):mode==='Pagada'||mode==='Condonada'?0:null;
+ const status=mode==='Pagada'||mode==='Cobrada en plazos'&&remaining===0?'Pagada':mode==='Cobrada en plazos'?'En plazos':mode==='Condonada'?'Condonada':'Por definir';
+ return {mode,amount,parts,note:base.note||'',charged,paid,remaining,status};
+}
+
+
 // Monthly balances are computed from effective payment dates, not the date a
 // receipt was emitted. The late charge is not a cash movement and is never
 // charged again on a prior charge or on principal paid within the grace period.
