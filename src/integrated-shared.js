@@ -7,7 +7,50 @@ function periodDates(month,half){const [y,m]=month.split('-').map(Number);return
 function formatDMY(d){if(!d)return 'Fecha por confirmar';const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(d);if(!m)return String(d);return m[3]+'/'+m[2]+'/'+(+m[1]>=1970&&+m[1]<=2069?m[1].slice(2):m[1])}
 function shortDateText(value){return String(value??'').replace(/\b(\d{2})\/(\d{2})\/(\d{4})\b/g,(all,d,m,y)=>formatDMY(y+'-'+m+'-'+d)).replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g,(all,y,m,d)=>formatDMY(y+'-'+m+'-'+d))}
 function periodTitle(p){const m=/^(\d{4}-\d{2}) Q([12])$/.exec(p||'');if(!m)return p||'';const dates=periodDates(m[1],+m[2]);return (m[2]==='1'?'Primera':'Segunda')+' quincena de '+new Intl.DateTimeFormat('es-MX',{month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(m[1]+'-01T12:00:00Z'))+' ('+formatDMY(dates.start)+' al '+formatDMY(dates.end)+')'}
-function monthCoverage(start){const [y,m,d]=start.split('-').map(Number),last=new Date(Date.UTC(y,m+1,0)).getUTCDate(),next=new Date(Date.UTC(y,m,Math.min(d,last)));next.setUTCDate(next.getUTCDate()-1);return {start,end:next.toISOString().slice(0,10)}}
+// Receipt dates are due-to-due (not payment-date-to-day-before).
+function receiptISO(value){const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(value||'');if(!m)return '';const dt=new Date(value+'T12:00:00Z');return Number.isFinite(dt.getTime())&&dt.toISOString().slice(0,10)===value?value:''}
+function receiptFullDate(value){const iso=receiptISO(value);return iso?iso.slice(8,10)+'/'+iso.slice(5,7)+'/'+iso.slice(0,4):''}
+function receiptMonthDay(month,offset,day){const [y,m]=month.split('-').map(Number),date=new Date(Date.UTC(y,m-1+offset,1)),last=new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+1,0)).getUTCDate();date.setUTCDate(Math.min(day,last));return date.toISOString().slice(0,10)}
+function monthCoverage(start){return {start,end:receiptMonthDay(start.slice(0,7),1,+start.slice(8,10))}}
+function receiptPreviousDay(iso){const d=new Date(iso+'T12:00:00Z');d.setUTCDate(d.getUTCDate()-1);return d.toISOString().slice(0,10)}
+function receiptIsMonthly(r){return r.kind==='Cobro'&&[r.category,...(r.concepts||[]).map(c=>c.category)].some(c=>['mensualidad','anticipo'].includes(normalized(c)))}
+function receiptStoredRange(r){
+ if(receiptISO(r.coverageStart)&&receiptISO(r.coverageEnd)&&r.coverageStart<=r.coverageEnd)return {start:r.coverageStart,end:r.coverageEnd};
+ const m=/^\s*(\d{2})\/(\d{2})\/(\d{2}|\d{4})\s*(?:al|a|[-–—])\s*(\d{2})\/(\d{2})\/(\d{2}|\d{4})\s*$/i.exec(typeof r.coverage==='string'?r.coverage:'');
+ if(!m)return null;
+ const parse=(d,m,y)=>receiptISO((y.length===2?'20'+y:y)+'-'+m+'-'+d),start=parse(m[1],m[2],m[3]),end=parse(m[4],m[5],m[6]);
+ return start&&end&&start<=end?{start,end}:null;
+}
+function receiptMonthlyDefault(s,r){
+ if(!receiptIsMonthly(r)||!/^\d{4}-(0[1-9]|1[0-2])$/.test(r.period||''))return null;
+ const resident=(s.residents||[]).find(x=>x.name===r.person);if(!resident)return null;
+ // An already recorded billing range supplies a more specific anchor than a legacy day-1 profile.
+ const previous=(s.records||[]).filter(x=>x.id!==r.id&&!x.voided&&x.person===r.person&&receiptIsMonthly(x)&&x.period<=r.period&&!x.coverageReason&&receiptStoredRange(x)).sort((a,b)=>String(b.period).localeCompare(String(a.period))||String(b.date||'').localeCompare(String(a.date||'')))[0];
+ const prior=previous&&receiptStoredRange(previous), configured=Number(resident.day);
+ const inferred=prior&&+prior.start.slice(8,10);
+ const anchor=configured>=2&&configured<=31?configured:inferred||((configured===1)?1:0);
+ if(anchor<1||anchor>31)return null;
+ let start=receiptMonthDay(r.period,-1,anchor),end=receiptMonthDay(r.period,0,anchor);
+ if(receiptISO(resident.start)&&resident.start>start&&resident.start<=end)start=resident.start;
+ return {start,end};
+}
+function receiptCoverage(s,r){
+ const stored=receiptStoredRange(r);
+ if(!receiptIsMonthly(r))return stored;
+ const automatic=receiptMonthlyDefault(s,r);
+ if(stored){
+  const legacyNext=monthCoverage(stored.start).end;
+  // Preserve custom ranges; reinterpret only the previous automatic day-before convention.
+  if(!r.coverageReason&&stored.end===receiptPreviousDay(legacyNext)){
+   const end=automatic&&automatic.start===stored.start?automatic.end:legacyNext;
+   return {start:stored.start,end};
+  }
+  return stored;
+ }
+ return automatic;
+}
+function receiptRangeText(range){return range?receiptFullDate(range.start)+' a '+receiptFullDate(range.end):''}
+
 function incomePart(r,category){if(r.voided)return 0;return r.concepts?.length?moneyTotal(r.concepts.filter(x=>x.category===category)):r.category===category?r.amount||0:0}
 function shiftPaid(s,shift){let total=0;for(const r of s.records){if(r.voided)continue;if(r.allocations)total+=moneyTotal(r.allocations.filter(a=>a.type==='shift'&&a.id===shift.id));else if(r.shiftIds?.includes(shift.id)||shift.payment===r.id)total+=shift.legacyPaidAmount??shift.amount??0}return centsRound(total+moneyTotal(loanPayrollCreditEntries(s,'shift',shift.id)))}
 function shiftFinance(s,sh){const mode=rosterMode(s,sh),paid=shiftPaid(s,sh),total=shiftEntitlement(s,sh),status=attendanceStatus(sh);if(status==='Programada'||sh.cancelled||sh.removedFromDay)return {paid,remaining:0,status:status==='Programada'?'Pendiente de confirmar':'Cancelada',tone:'neutral'};if(mode==='Quincenal'){const label=calendarPaymentLabel(s,sh);return {paid,remaining:0,status:label,tone:label==='Nómina pagada'?'paid':label==='Nómina parcialmente pagada'?'partial':'unpaid'}}if(paid>total)return {paid,remaining:0,status:'Revisar diferencia de pago',tone:'partial'};if(settlementForDay(s,sh))return {paid,remaining:0,status:'Pagada',tone:'paid'};const remaining=Math.max(0,centsRound(total-paid));return {paid,remaining,status:total===0?'Sin importe pendiente':remaining===0?'Pagada':paid>0?'Parcialmente pagada':'Pendiente de pago',tone:total===0?'neutral':remaining===0?'paid':paid>0?'partial':'unpaid'}}
