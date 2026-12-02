@@ -1,0 +1,32 @@
+name: Renara production smoke check
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check deployed login and anonymous restrictions
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://casa-renara.renaracasa.workers.dev
+          login=$(mktemp)
+          curl -fsS --max-time 20 "$base/login" -o "$login"
+          marker=$(grep -o 'name="renara-release" content="[^"]*"' "$login" || true)
+          printf 'Deployed release: %s\n' "$marker"
+          for path in /api/state /api/ops/state /api/catalog /api/archive /api/original; do
+            status=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "$base$path")
+            printf '%s %s\n' "$path" "$status"
+            test "$status" = 401 || test "$status" = 403
+          done
+          status=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' -X POST -H "Origin: $base" -H 'Content-Type: application/x-www-form-urlencoded' --data '' "$base/auth/recover")
+          printf 'Recovery endpoint status: %s\n' "$status"
+          test "$status" = 403
+          grep -q 'admin-managed-passwords-v5' "$login"
+          if grep -q 'href="/reset-password"' "$login"; then exit 1; fi
+          echo 'PASS production anonymous access and disabled recovery'
