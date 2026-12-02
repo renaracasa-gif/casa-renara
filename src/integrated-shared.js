@@ -13,7 +13,7 @@ function receiptFullDate(value){const iso=receiptISO(value);return iso?iso.slice
 function receiptMonthDay(month,offset,day){const [y,m]=month.split('-').map(Number),date=new Date(Date.UTC(y,m-1+offset,1)),last=new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+1,0)).getUTCDate();date.setUTCDate(Math.min(day,last));return date.toISOString().slice(0,10)}
 function monthCoverage(start){return {start,end:receiptPreviousDay(receiptMonthDay(start.slice(0,7),1,+start.slice(8,10)))}}
 function receiptPreviousDay(iso){const d=new Date(iso+'T12:00:00Z');d.setUTCDate(d.getUTCDate()-1);return d.toISOString().slice(0,10)}
-function receiptIsMonthly(r){return r.kind==='Cobro'&&[r.category,...(r.concepts||[]).map(c=>c.category)].some(c=>['mensualidad','anticipo'].includes(normalized(c)))}
+function receiptIsMonthly(r){return r.kind==='Cobro'&&[r.category,...(r.concepts||[]).map(c=>c.category)].some(c=>['mensualidad','anticipo','recargo por mora'].includes(normalized(c)))}
 function receiptStoredRange(r){
  if(receiptISO(r.coverageStart)&&receiptISO(r.coverageEnd)&&r.coverageStart<=r.coverageEnd)return {start:r.coverageStart,end:r.coverageEnd};
  const m=/^\s*(\d{2})\/(\d{2})\/(\d{2}|\d{4})\s*(?:al|a|[-–—])\s*(\d{2})\/(\d{2})\/(\d{2}|\d{4})\s*$/i.exec(typeof r.coverage==='string'?r.coverage:'');
@@ -51,6 +51,73 @@ function receiptCoverage(s,r){
 function receiptRangeText(range){return range?receiptFullDate(range.start)+' al '+receiptFullDate(range.end):''}
 
 function incomePart(r,category){if(r.voided)return 0;return r.concepts?.length?moneyTotal(r.concepts.filter(x=>x.category===category)):r.category===category?r.amount||0:0}
+
+// Monthly balances are computed from effective payment dates, not the date a
+// receipt was emitted. The late charge is not a cash movement and is never
+// charged again on a prior charge or on principal paid within the grace period.
+// Do not retroactively assess penalties for months before this policy release.
+const residentLateCategory='Recargo por mora',residentLateStart='2026-12';
+function residentPaymentPart(r,categories){
+ if(r.voided||r.kind!=='Cobro')return 0;
+ const lines=r.concepts?.length?r.concepts:[{category:r.category,amount:r.amount}];
+ return centsRound(lines.filter(x=>categories.includes(normalized(x.category||''))).reduce((n,x)=>n+(Number(x.amount)||0),0));
+}
+const residentPrincipalPart=r=>residentPaymentPart(r,['mensualidad','anticipo']);
+const residentLatePart=r=>residentPaymentPart(r,['recargo por mora']);
+function residentMonthly(s,r,m,asOf){
+ const payments=(s.records||[]).filter(x=>!x.voided&&x.kind==='Cobro'&&x.person===r.name&&x.period===m);
+ const historical=payments.filter(x=>/^c\d+$/.test(x.id)&&residentPrincipalPart(x)>0);
+ const terms=r.monthlyTerms?.[m];
+ const fee=centsRound(terms?.fee??(m<residentLateStart&&historical.length?historical.reduce((n,x)=>n+(x.history?.[0]?.before?.amount??residentPrincipalPart(x)),0):Number(r.fee)||0));
+ const scheduled=receiptMonthDay(m,0,terms?.day??(+r.day||1)),start=terms?.start??r.start;
+ const d=start?.slice(0,7)===m&&start>scheduled?start:scheduled;
+ const graceEnd=superDateAdd(d,5),lateDate=superDateAdd(d,6);
+ const received=payments.filter(x=>!receiptISO(x.date)||x.date<=asOf);
+ const paid=centsRound(received.reduce((n,x)=>n+residentPrincipalPart(x),0));
+ const capital=Math.max(0,centsRound(fee-paid));
+ const beforeDeadline=received.filter(x=>receiptISO(x.date)&&x.date<=graceEnd).reduce((n,x)=>n+residentPrincipalPart(x),0);
+ const undated=received.filter(x=>!receiptISO(x.date)).reduce((n,x)=>n+residentPrincipalPart(x),0);
+ const base=Math.max(0,centsRound(fee-beforeDeadline));
+ const enabled=m>=residentLateStart&&r.stayMode!=='Por día'&&(!start||start.slice(0,7)<=m);
+ const lateUncertain=enabled&&asOf>=lateDate&&base>0&&undated>0;
+ const lateCharge=enabled&&asOf>=lateDate&&!lateUncertain?centsRound(base*.10):0;
+ const latePaid=centsRound(received.reduce((n,x)=>n+residentLatePart(x),0));
+ const lateOwes=Math.max(0,centsRound(lateCharge-latePaid)),owes=centsRound(capital+lateOwes);
+ const status=lateUncertain?'Recargo por confirmar':owes===0?'Pagada':asOf<d?'Próxima':asOf<=graceEnd?'En plazo':'Vencida';
+ return {fee,d,graceEnd,lateDate,enabled,paid,capital,base,lateCharge,latePaid,lateOwes,lateUncertain,owes,status};
+}
+function residentPaymentSignature(r){
+ const lines=r.concepts?.length?r.concepts:[{category:r.category,amount:r.amount}],by=Object.create(null);
+ for(const l of lines){const k=normalized(l.category||'');by[k]=(by[k]||0)+Math.round((Number(l.amount)||0)*100)}
+ return JSON.stringify(Object.entries(by).sort(([a],[b])=>a.localeCompare(b)));
+}
+function residentPaymentTwin(a,b){
+ return a!==b&&a.id!==b.id&&!a.voided&&!b.voided&&a.kind==='Cobro'&&b.kind==='Cobro'&&a.person===b.person&&(a.date===b.date||!a.date||!b.date)&&(a.period||'')===(b.period||'')&&Math.round(a.amount*100)===Math.round(b.amount*100)&&residentPaymentSignature(a)===residentPaymentSignature(b)&&!(a.ref?.trim()&&b.ref?.trim()&&normalized(a.ref)!==normalized(b.ref));
+}
+function residentPaymentGuard(s,p,oldId){
+ if(p.kind!=='Cobro')return;
+ requireValue(!s.records.some(x=>x.id!==oldId&&residentPaymentTwin(x,p)),'Ya existe un cobro igual para ese residente, fecha, mes e importe. Consulta el pago existente y emite su comprobante. Si son pagos realmente distintos, registra referencias diferentes.');
+ const late=residentLatePart(p);
+ if(residentPrincipalPart(p)>0||late>0)requireValue(/^\d{4}-(0[1-9]|1[0-2])$/.test(p.period||''),'Indica el mes al que corresponde el pago.');
+ if(late>0){
+  const r=s.residents.find(x=>x.name===p.person);requireValue(r,'Elige el residente.');
+  const balance=residentMonthly({...s,records:s.records.filter(x=>x.id!==oldId)},r,p.period,p.date);
+  requireValue(!balance.lateUncertain&&p.date>=balance.lateDate&&late<=balance.lateOwes,'El recargo no está vencido, requiere confirmar fechas, o supera el saldo del recargo de esta mensualidad.');
+ }
+}
+// Preserve terms of already elapsed periods when the profile is legitimately changed.
+function preserveResidentTerms(r,asOf){
+ if(!r||r.stayMode==='Por día'||!receiptISO(r.start))return;
+ const first=r.start.slice(0,7)>residentLateStart?r.start.slice(0,7):residentLateStart;
+ const last=asOf.slice(0,7);
+ if(first>last)return;
+ r.monthlyTerms??={};
+ for(let m=first;m<=last;m=receiptMonthDay(m,1,1).slice(0,7)){
+  if(m===last&&asOf<=superDateAdd(receiptMonthDay(m,0,+r.day||1),5))break;
+  r.monthlyTerms[m]??={fee:Number(r.fee)||0,day:+r.day||1,start:r.start};
+ }
+}
+
 function shiftPaid(s,shift){let total=0;for(const r of s.records){if(r.voided)continue;if(r.allocations)total+=moneyTotal(r.allocations.filter(a=>a.type==='shift'&&a.id===shift.id));else if(r.shiftIds?.includes(shift.id)||shift.payment===r.id)total+=shift.legacyPaidAmount??shift.amount??0}return centsRound(total+moneyTotal(loanPayrollCreditEntries(s,'shift',shift.id)))}
 function shiftFinance(s,sh){const mode=rosterMode(s,sh),paid=shiftPaid(s,sh),total=shiftEntitlement(s,sh),status=attendanceStatus(sh);if(status==='Programada'||sh.cancelled||sh.removedFromDay)return {paid,remaining:0,status:status==='Programada'?'Pendiente de confirmar':'Cancelada',tone:'neutral'};if(mode==='Quincenal'){const label=calendarPaymentLabel(s,sh);return {paid,remaining:0,status:label,tone:label==='Nómina pagada'?'paid':label==='Nómina parcialmente pagada'?'partial':'unpaid'}}if(paid>total)return {paid,remaining:0,status:'Revisar diferencia de pago',tone:'partial'};if(settlementForDay(s,sh))return {paid,remaining:0,status:'Pagada',tone:'paid'};const remaining=Math.max(0,centsRound(total-paid));return {paid,remaining,status:total===0?'Sin importe pendiente':remaining===0?'Pagada':paid>0?'Parcialmente pagada':'Pendiente de pago',tone:total===0?'neutral':remaining===0?'paid':paid>0?'partial':'unpaid'}}
 // A salary payment belongs to a person AND a quincena, never just a date range.

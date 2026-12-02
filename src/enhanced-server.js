@@ -37,7 +37,7 @@ function upgraded(s,action,d,actor){
   return true;
  }
  if(action==='cancelReceipt'||action==='reissueReceipt'){
-  const r=old(s.records,d.id);requireValue(r.folio&&['Cobro','Nómina','Gasto'].includes(r.kind),'Selecciona un recibo emitido.');
+  const r=old(s.records,d.id);requireValue(!r.voided&&r.folio&&['Cobro','Nómina','Gasto'].includes(r.kind),'Selecciona un recibo emitido.');
  if(action==='cancelReceipt'){
    requireValue(r.receiptStatus!=='Cancelado','El recibo ya está cancelado.');
    change(r,{receiptStatus:'Cancelado',receiptReason:d.reason||''});return true;
@@ -59,7 +59,7 @@ function upgraded(s,action,d,actor){
  if(action==='profile'){
  const resident=d.type==='resident',list=resident?s.residents:s.staff,name=d.name?.trim();requireValue(name,'Indica el nombre.');
  const item=list.find(x=>x.name===d.oldName);requireValue(!d.oldName||item,'La ficha cambió.');requireValue(!list.some(x=>x!==item&&normalized(x.name)===normalized(name)),'Ya existe ese nombre.');
- if(resident){requireValue(['Mensual','Por día'].includes(d.stayMode||'Mensual'),'Modalidad inválida.');money(d.dailyRate||0,true);money(d.fee,true);date(d.start);requireValue(Number.isInteger(d.day)&&d.day>=1&&d.day<=31,'Revisa el día de pago.');const ins=d.enrollment;requireValue(['Cobrada en plazos','Condonada','Sin definir'].includes(ins.mode),'Revisa inscripción.');money(ins.amount,ins.mode!=='Cobrada en plazos');requireValue(Number.isInteger(ins.parts)&&ins.parts>=1&&ins.parts<=120,'Revisa los plazos.');
+ if(resident){if(item&&(Number(item.fee)!==Number(d.fee)||item.day!==d.day||item.start!==d.start||item.stayMode!==d.stayMode))preserveResidentTerms(item,new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City'}).format(new Date()));requireValue(['Mensual','Por día'].includes(d.stayMode||'Mensual'),'Modalidad inválida.');money(d.dailyRate||0,true);money(d.fee,true);date(d.start);requireValue(Number.isInteger(d.day)&&d.day>=1&&d.day<=31,'Revisa el día de pago.');const ins=d.enrollment;requireValue(['Cobrada en plazos','Condonada','Sin definir'].includes(ins.mode),'Revisa inscripción.');money(ins.amount,ins.mode!=='Cobrada en plazos');requireValue(Number.isInteger(ins.parts)&&ins.parts>=1&&ins.parts<=120,'Revisa los plazos.');
  const charge=s.charges.find(x=>x.person===(item?.name||name)&&x.category==='Inscripción');
  if(charge){charge.amount=ins.mode==='Cobrada en plazos'?ins.amount:0;charge.note=ins.note;charge.parts=ins.parts;}
  else if(ins.mode!=='Sin definir')s.charges.push({id:crypto.randomUUID(),person:name,category:'Inscripción',period:'',date:d.start,amount:ins.mode==='Condonada'?0:ins.amount,note:ins.note,parts:ins.parts});
@@ -71,13 +71,13 @@ function upgraded(s,action,d,actor){
  if(action==='archiveEdit'){d={...d,category:canonicalExpenseCategory(d.category)};requireValue((s.renaraPrivate?.catalog||[]).some(x=>x.id===d.id),'Compra desconocida.');money(d.amount);requireValue(rubros.includes(d.category),'Rubro inválido.');if(d.date)date(d.date);s.purchaseChanges??={};s.purchaseChanges[d.id]={date:d.date,category:d.category,amount:d.amount,note:d.note,merchant:d.merchant};return true;}
  if(action==='purchaseEdit'){d={...d,category:canonicalExpenseCategory(d.category)};const r=old(s.records,d.id);requireValue(r.kind==='Gasto'&&rubros.includes(d.category),'Compra inválida.');change(r,{category:d.category,note:d.note,merchant:d.merchant});return true;}
  if(action==='chargeEdit'){const r=old(s.charges,d.id);money(d.amount,true);date(d.date);requireValue(s.residents.some(x=>x.name===d.person),'Selecciona residente.');change(r,d);return true;}
- if(action==='adjust'){const r=old(s.records,d.id);requireValue(!r.allocations&&!r.spendingType,'Corrige este pago desde su módulo de origen para conservar los vínculos.');requireValue(!r.terminationId,'Los pagos de baja conservan su desglose. Revisa su expediente.');requireValue(r.kind===d.kind,'Tipo inválido.');if(d.date)date(d.date);if(d.amount!==null)money(d.amount);else requireValue(r.amount==null,'Falta importe.');
+ if(action==='adjust'){const r=old(s.records,d.id);requireValue(!r.voided&&!r.allocations&&!r.spendingType,'Corrige este pago desde su módulo de origen para conservar los vínculos.');requireValue(!r.terminationId,'Los pagos de baja conservan su desglose. Revisa su expediente.');requireValue(r.kind===d.kind,'Tipo inválido.');if(d.date)date(d.date);if(d.amount!==null)money(d.amount);else requireValue(r.amount==null,'Falta importe.');
  requireValue([...accounts,'Por identificar','Personal'].includes(d.account),'Cuenta inválida.');
  if(d.kind==='Traslado')requireValue(accounts.includes(d.to)&&accounts.includes(d.account)&&d.account!==d.to,'Elige cuentas distintas.');
  if(d.kind==='Nómina'&&r.shiftIds?.length){const sh=s.shifts.filter(x=>r.shiftIds.includes(x.id));requireValue(sh.every(x=>x.person===d.person)&&d.amount>=sh.reduce((a,x)=>a+x.amount,0),'Revisa las guardias vinculadas.');d.base=Math.round((d.amount-sh.reduce((a,x)=>a+x.amount,0))*100)/100;}
  if(d.kind==='Gasto'&&d.account==='Personal'&&d.reimbursable===false)requireValue(typeof d.person==='string'&&d.person.trim().length>0,'Elige un participante de inversión.');
  if(d.kind==='Gasto'&&d.account==='Personal')requireValue(d.person?.trim(),'Falta pagador.');
- if(d.kind==='Cobro')requireValue(s.residents.some(x=>x.name===d.person),'Selecciona residente.');
+ if(d.kind==='Cobro'){requireValue(s.residents.some(x=>x.name===d.person),'Selecciona residente.');const candidate={...r,...d};if(candidate.concepts?.length)requireValue(moneyTotal(candidate.concepts)===candidate.amount,'Modifica el desglose de conceptos desde el comprobante.');residentPaymentGuard(s,candidate,r.id);}
  if(d.kind==='Reembolso'&&r.link){const g=old(s.records,r.link);requireValue(d.amount===g.amount&&d.person===g.person,'El reembolso está vinculado al gasto original.');}
  if(d.kind==='Gasto'&&s.records.some(x=>x.link===r.id))requireValue(d.amount===r.amount&&d.account===r.account&&d.person===r.person,'Conserva la relación con el reembolso ya pagado.');
  if(d.products){for(const p of d.products)money(p.amount);requireValue(d.products.reduce((a,x)=>a+x.amount,0)<=d.amount+.001,'El desglose supera el ticket.');}
