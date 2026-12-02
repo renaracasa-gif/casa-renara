@@ -90,6 +90,72 @@ async function staffDocumentRoute(req,env,s,row,db,u){
  if(!saved.meta.changes){if(uploadedKey)try{await env.BUCKET.delete(uploadedKey)}catch{}return json({error:'Los datos cambiaron. Recarga la aplicación y vuelve a intentar.'},409)}
  return json({id:result,state:s,rev:row.rev+1});
 }
+// The photo namespace is independent of financial and employee attachments.
+// A photo is served only when it belongs to a visible, authorized asset.
+const assetPhotoLimit=5_000_000,assetPhotoMax=20,assetPhotosPerSave=5;
+function assetPhotoType(b){
+ const type=staffDocFileType(b);if(type==='image/jpeg'||type==='image/png')return type;
+ if(b.length>=12&&String.fromCharCode(...b.slice(0,4))==='RIFF'&&String.fromCharCode(...b.slice(8,12))==='WEBP')return 'image/webp';
+ return '';
+}
+async function assetPhotoRoute(req,env,s,row,db,u,role){
+ if(role==='Colaborador')return json({error:'No tienes acceso al inventario.'},403);
+ const actor=opsActor(req,role),admin=role==='Administración',assets=s.operations?.assets||[],base='/api/ops/asset-photos',collection=u.pathname===base;
+ const missing=()=>json({error:'Fotografía no encontrada.'},404);
+ if(!env.BUCKET)return json({error:'Almacenamiento de fotografías no disponible.'},503);
+ if(!collection&&req.method==='GET'){
+  const ids=u.pathname.slice(base.length+1).split('/');if(ids.length!==2||!ids.every(staffDocUUID))return missing();
+  const [assetId,photoId]=ids,a=assets.find(x=>x.id===assetId);
+  if(!a||!opsAssetVisible(s,a,admin))return missing();
+  const photo=(a.photos||[]).find(x=>x.id===photoId);if(!photo)return missing();
+  const obj=await env.BUCKET.get('asset-photo/'+assetId+'/'+photoId);if(!obj)return missing();
+  return new Response(obj.body,{headers:{'content-type':photo.contentType,'content-disposition':(u.searchParams.has('download')?'attachment':'inline')+"; filename*=UTF-8''"+encodeURIComponent(photo.filename).replace(/[!'()*]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase()),'cache-control':'private, no-store, max-age=0','x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; sandbox",'referrer-policy':'no-referrer'}});
+ }
+ if(!collection||req.method!=='POST')return json({error:'Operación no permitida.'},405);
+ requireValue(Number(req.headers.get('content-length')||0)<=25_500_000,'Selecciona hasta 5 fotos de 5 MB cada una.');
+ const form=await req.formData(),d=JSON.parse(String(form.get('data')||'null')),rev=Number(form.get('rev')),files=form.getAll('photo');
+ requireValue(d&&typeof d==='object'&&staffDocUUID(d.requestId),'No se pudo identificar la operación.');
+ const prior=(s.operations?.audit||[]).find(x=>x.requestId===d.requestId&&x.actor.id===actor.id);
+ const week=teamWeek(u.searchParams.get('week')),indicatorMonth=u.searchParams.get('indicatorMonth');if(indicatorMonth)teamIndicatorMonth(indicatorMonth);
+ const reply=(id,revision)=>json({id,rev:revision,state:opsView(s,role,actor,week,indicatorMonth)});
+ // Repeated requests after a lost response must not create duplicate assets or photos.
+ if(prior){
+  const old=assets.find(x=>x.id===prior.result);
+  requireValue(prior.action==='assetSave'&&old&&(!d.id||d.id===old.id)&&opsAssetVisible(s,old,admin),'La operación no corresponde a esta ficha.');
+  return reply(old.id,row.rev);
+ }
+ if(form.get('rev')===null||!Number.isSafeInteger(rev)||rev!==row.rev)return json({error:'Los datos cambiaron. Actualiza y vuelve a intentar.'},409);
+ requireValue(files.length>=1&&files.length<=assetPhotosPerSave,'Selecciona de 1 a 5 fotografías.');
+ const prepared=[];
+ for(const file of files){
+  requireValue(file&&typeof file.arrayBuffer==='function'&&file.size>0&&file.size<=assetPhotoLimit,'Cada fotografía debe pesar hasta 5 MB.');
+  const bytes=await file.arrayBuffer(),contentType=assetPhotoType(new Uint8Array(bytes));requireValue(contentType,'Formato de fotografía no compatible. Usa JPG, PNG o WEBP.');
+  const ext={'image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp'}[contentType];
+  const name=String(file.name||'Fotografía').split(/[\\/]/).pop().replace(/[\x00-\x1F\x7F]/g,'').trim().slice(0,150);
+  prepared.push({bytes,photo:{id:crypto.randomUUID(),filename:(name.replace(/\.[^.]+$/,'')||'Fotografía')+ext,contentType,bytes:file.size,at:new Date().toISOString(),by:actor.email}});
+ }
+ // Apply the same permissions, field validation, and history as an ordinary asset edit.
+ // No storage writes occur until asset validation and the total photo count pass.
+ const id=opsApply(s,'assetSave',d,actor),a=s.operations.assets.find(x=>x.id===id);
+ requireValue(a&&opsAssetVisible(s,a,admin)&&!a.archived,'No tienes permiso para modificar este inventario.');
+ requireValue((a.photos||[]).length+prepared.length<=assetPhotoMax,'Cada ficha admite hasta 20 fotografías.');
+ const uploaded=[];
+ const cleanup=async()=>{for(const key of uploaded){try{await env.BUCKET.delete(key)}catch{}}};
+ try{
+  for(const {bytes,photo} of prepared){
+   const key='asset-photo/'+id+'/'+photo.id;
+   // Record the unique new key before the put so a partial storage failure can be cleaned up.
+   uploaded.push(key);
+   await env.BUCKET.put(key,bytes,{httpMetadata:{contentType:photo.contentType,cacheControl:'private, no-store'}});
+  }
+ }catch{await cleanup();return json({error:'No se pudieron cargar las fotografías. No se guardó la ficha; vuelve a intentar.'},503)}
+ (a.photos??=[]).push(...prepared.map(x=>x.photo));
+ // If the DB request itself throws, its outcome may be unknown: do not delete possibly
+ // committed photos. A retry with the same operation id resolves a successful commit.
+ const saved=await db.prepare('UPDATE caja SET rev=rev+1,body=? WHERE id=1 AND rev=?').bind(JSON.stringify(s),rev).run();
+ if(!saved.meta.changes){await cleanup();return json({error:'Los datos cambiaron. Actualiza y vuelve a intentar.'},409)}
+ return reply(id,rev+1);
+}
 export default {async fetch(req,env){
  const u=new URL(req.url), path=u.pathname;
  if(!req.headers.get('oai-authenticated-user-id'))return new Response('Inicia sesión para abrir Casa Renara.',{status:403});
@@ -120,6 +186,7 @@ export default {async fetch(req,env){
   if(!saved.meta.changes)return json({error:'Los datos cambiaron. Actualiza y vuelve a intentar.'},409);
   return json({id:result,rev:rev+1,state:opsView(s,role,opsActor(req,role),week,indicatorMonth)});
  }
+ if(path==='/api/ops/asset-photos'||path.startsWith('/api/ops/asset-photos/'))return await assetPhotoRoute(req,env,s,row,db,u,role);
  if(role!=='Administración')return json({error:'Acceso reservado a administración.'},403);
  if(path==='/api/staff-documents'||path.startsWith('/api/staff-documents/'))return await staffDocumentRoute(req,env,s,row,db,u);
  if(path==='/api/archive'||path==='/api/original'){const key=path==='/api/archive'?'legacy/archive.json':'legacy/original.pdf';const obj=await env.BUCKET.get(key);return obj?new Response(obj.body,{headers:{'content-type':path==='/api/archive'?'application/json':'application/pdf','cache-control':'private, no-store','x-content-type-options':'nosniff'}}):json({error:'Archivo histórico pendiente de restauración.'},404);}

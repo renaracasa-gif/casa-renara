@@ -2,7 +2,7 @@
 const opsRoles=['Encargada','Personal de farmacia','Colaborador'];
 const opsCategories=['Alimentos','Limpieza','Farmacia e insumos de enfermería','Otros'];
 const opsTypes=['Solicitud','Por agotarse','Agotado','Desperdicio'];
-const opsAssetCategories=['Fisioterapia','Mobiliario','Equipo médico','Cocina','Limpieza y equipo','Electrónica','Otros'];
+const opsAssetCategories=['Fisioterapia','Mobiliario','Equipo médico','Cocina','Limpieza y equipo','Electrónica','Papelería','Otros'];
 const opsAssetConditions=['Bueno','Regular','Requiere reparación','Fuera de servicio','No localizado'];
 const opsBelongingCategories=['Ropa y calzado','Higiene personal','Artículos personales','Equipo y ayudas personales','Otros'];
 const opsBelongingConditions=['Bueno','Regular','Dañado','No localizado','Agotado','Entregado a familia'];
@@ -51,7 +51,7 @@ function opsAssetResidentActive(s,a){const r=opsAssetResident(s,a);return !!r&&o
 function opsAssetVisible(s,a,admin){return admin||!a.archived&&(opsAssetScope(a)==='Renara'?a.category==='Fisioterapia':opsAssetResidentActive(s,a))}
 function opsAssetFields(a){const {name,category,quantity,unit,location,condition,code,maintenance,note,scope,resident,updatedAt,updatedBy,createdAt}=a||{};return {name,category,quantity,unit:unit||'Piezas',location,condition,code,maintenance,note,scope:opsAssetScope(a),resident,updatedAt,updatedBy,createdAt}}
 function opsAssetView(s,a,admin){const scope=opsAssetScope(a),resident=scope==='Residente'?(opsAssetResident(s,a)?.name||a.resident||''):'',residentActive=scope==='Residente'&&opsAssetResidentActive(s,a);
- return admin?{...a,scope,resident,residentActive,unit:a.unit||'Piezas'}:{...opsAssetFields(a),id:a.id,resident,residentActive,archived:false,history:(a.history||[]).map(h=>({kind:h.kind,at:h.at,by:h.by,reason:h.reason,before:opsAssetFields(h.before)}))};
+ return admin?{...a,scope,resident,residentActive,unit:a.unit||'Piezas'}:{...opsAssetFields(a),id:a.id,resident,residentActive,archived:false,photos:(a.photos||[]).map(({id,filename,at,bytes,contentType})=>({id,filename,at,bytes,contentType})),history:(a.history||[]).map(h=>({kind:h.kind,at:h.at,by:h.by,reason:h.reason,before:opsAssetFields(h.before)}))};
 }
 const opsIsPharmacy=x=>x.category===opsCategories[2];
 const opsVisiblePharmacy=(s,p,admin)=>admin||!p.archived&&(p.scope!=='Residente'||opsResidents(s).some(r=>r.name===p.resident));
@@ -304,7 +304,7 @@ function opsApply(s,action,d,actor){
   const values={scope,resident:residentName,residentKey,name,category:d.category,condition:d.condition,quantity,unit,location,code,maintenance:personal?'':opsDate(d.maintenance,true),note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
   if(admin){values.acquired=opsDate(d.acquired,true);values.cost=opsNumber(d.cost,'Revisa el costo total.',{optional:true,zero:true})}
   if(resident&&!resident.assetInventoryId)resident.assetInventoryId=residentKey;
-  if(old){const {history,...before}=old;(old.history??=[]).push({kind:'Actualización',at:stamp.createdAt,by:actor.email,reason,before});Object.assign(old,values);result=old.id}
+  if(old){const {history,photos,...before}=old;(old.history??=[]).push({kind:'Actualización',at:stamp.createdAt,by:actor.email,reason,before});Object.assign(old,values);result=old.id}
   else assets.push({id,...values,archived:false,history:[],...stamp});
  }else if(action==='assetArchive'||action==='assetRestore'){
   requireValue(admin,'Solo administración gestiona el inventario de equipo.');
@@ -312,7 +312,7 @@ function opsApply(s,action,d,actor){
   requireValue(!!a.archived!==archiving,archiving?'El bien ya está dado de baja.':'El bien ya está activo.');
   const reason=opsRequireText(d.reason,'Indica el motivo.',300);
   if(!archiving&&a.code)requireValue(!assets.some(x=>x!==a&&!x.archived&&opsAssetScope(x)===opsAssetScope(a)&&(opsAssetScope(a)!=='Residente'||opsAssetResident(s,x)===opsAssetResident(s,a))&&x.code&&normalized(x.code)===normalized(a.code)),'Ese identificador ya está en uso. Corrige la ficha activa antes de reactivar.');
-  const {history,...before}=a;(a.history??=[]).push({kind:archiving?'Baja':'Reactivación',at:stamp.createdAt,by:actor.email,reason,before});
+  const {history,photos,...before}=a;(a.history??=[]).push({kind:archiving?'Baja':'Reactivación',at:stamp.createdAt,by:actor.email,reason,before});
   a.archived=archiving;a.archiveReason=archiving?reason:'';a.archivedAt=archiving?stamp.createdAt:'';a.updatedAt=stamp.createdAt;a.updatedBy=actor.email;result=a.id;
  }else if(action==='archivePharmacy'){
   requireValue(admin,'Solo administración archiva fichas.');const p=find(o.pharmacy,d.id);requireValue(p.lots.every(l=>l.quantity===0),'Registra la salida o el conteo de existencias antes de archivar.');p.archived=true;p.archiveReason=opsRequireText(d.reason,'Indica motivo.');p.archivedAt=stamp.createdAt;result=p.id;

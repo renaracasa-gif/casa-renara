@@ -200,3 +200,58 @@ assert.equal(JSON.stringify(JSON.parse(row.body).records),financialBeforeFeedbac
 assert.equal((await call('team@example.test','/api/ops/state?indicatorMonth=invalid')).status,400);
 console.log('PASS monthly peer indicators: multiple authors, measurable outcomes, author-only editing, month filter, no finance changes');
 }
+
+// Inventory evidence: private, scoped to the asset, no financial changes.
+// Fixtures are a small PNG and a WebP generated only for this isolated test.
+{
+const photoBase='/api/ops/asset-photos',png=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jwZEAAAAASUVORK5CYII=','base64')),webp=Uint8Array.from(Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA','base64'));
+const office={scope:'Renara',name:'Carpetas de prueba',category:'Papelería',condition:'Bueno',location:'Oficina',quantity:3};
+const fisio={scope:'Renara',name:'Equipo foto prueba',category:'Fisioterapia',condition:'Bueno',location:'Sala',quantity:1};
+const bodyBefore=JSON.parse(row.body),finance=JSON.stringify(bodyBefore.records),bucketBefore=blobs.size;
+const postPhotos=(email,d,{revision=row.rev,id=crypto.randomUUID(),files=[{bytes:png,name:'prueba.png',type:'image/png'}],origin='https://renara.test'}={})=>{
+ const f=new FormData();f.append('data',JSON.stringify({...d,requestId:id}));f.append('rev',String(revision));
+ for(const a of files)f.append('photo',new Blob([a.bytes],{type:a.type}),a.name);
+ return worker.fetch(new Request('https://renara.test'+photoBase,{method:'POST',headers:{'oai-authenticated-user-id':'id-'+email,'oai-authenticated-user-email':email,origin},body:f}),env);
+};
+const originalRev=row.rev;
+assert.equal((await postPhotos('team@example.test',fisio)).status,403);
+assert.equal((await postPhotos('unknown@example.test',fisio)).status,403);
+assert.equal((await postPhotos('care@example.test',office)).status,400);
+assert.equal((await postPhotos(owner,office,{revision:originalRev-1})).status,409);
+assert.equal((await postPhotos(owner,office,{origin:'https://other.test'})).status,403);
+assert.equal((await postPhotos(owner,office,{files:[{bytes:'<svg/>',type:'image/png',name:'danger.png'}]})).status,400);
+assert.equal((await postPhotos(owner,office,{files:[{bytes:pdf,type:'application/pdf',name:'document.pdf'}]})).status,400);
+assert.equal((await postPhotos(owner,office,{files:Array(6).fill({bytes:png,name:'p.png',type:'image/png'})})).status,400);
+assert.equal((await postPhotos(owner,office,{files:[{bytes:new Uint8Array(5_000_001),type:'image/png',name:'large.png'}]})).status,400);
+assert.equal(row.rev,originalRev);assert.equal(blobs.size,bucketBefore);
+const token=crypto.randomUUID(),create=await postPhotos(owner,office,{id:token,files:[{bytes:png,name:'foto.png',type:'image/png'},{bytes:webp,name:'foto.webp',type:'image/webp'}]});
+assert.equal(create.status,200,await create.clone().text());const created=await create.json(),officeId=created.id,a=created.state.assets.find(x=>x.id===officeId);
+assert.equal(a.category,'Papelería');assert.equal(a.photos.length,2);assert.equal(blobs.size,bucketBefore+2);
+const firstPhoto=a.photos[0],url=photoBase+'/'+officeId+'/'+firstPhoto.id;
+let image=await call(owner,url);assert.equal(image.status,200);assert.equal(image.headers.get('content-type'),'image/png');assert.match(image.headers.get('cache-control'),/private, no-store/);assert.match(image.headers.get('content-disposition'),/^inline/);assert.deepEqual(new Uint8Array(await image.arrayBuffer()),png);
+assert.match((await call(owner,url+'?download=1')).headers.get('content-disposition'),/^attachment/);
+for(const email of ['care@example.test','manager@example.test','team@example.test','unknown@example.test'])assert([403,404].includes((await call(email,url)).status));
+assert.equal((await worker.fetch(new Request('https://renara.test'+url),env)).status,403);
+assert.equal((await call(owner,'/api/attachment/'+firstPhoto.id)).status,404);
+const repeat=await postPhotos(owner,office,{id:token,revision:originalRev});assert.equal(repeat.status,200);assert.equal((await repeat.json()).id,officeId);assert.equal(blobs.size,bucketBefore+2);assert.equal(row.rev,originalRev+1);
+const regularEdit=await opSave(owner,'assetSave',{...office,id:officeId,quantity:4});assert.equal(regularEdit.status,200);assert.equal((await regularEdit.json()).state.assets.find(x=>x.id===officeId).photos.length,2);
+const additional=await postPhotos(owner,{...office,id:officeId,quantity:4});assert.equal(additional.status,200);assert.equal((await additional.json()).state.assets.find(x=>x.id===officeId).photos.length,3);
+const fisioResult=await postPhotos('care@example.test',fisio);assert.equal(fisioResult.status,200);const fis=await fisioResult.json(),fa=fis.state.assets.find(x=>x.id===fis.id);
+assert.equal(fa.photos.length,1);assert(!('by' in fa.photos[0]));assert(!('cost' in fa));const fisUrl=photoBase+'/'+fa.id+'/'+fa.photos[0].id;
+assert.equal((await call('manager@example.test',fisUrl)).status,200);assert.equal((await call('team@example.test',fisUrl)).status,403);
+assert.equal((await call(owner,photoBase+'/'+fa.id+'/'+firstPhoto.id)).status,404);
+const belongingResult=await postPhotos('manager@example.test',{...belong,name:'Pertenencia con evidencia'});assert.equal(belongingResult.status,200);const bp=await belongingResult.json(),ba=bp.state.assets.find(x=>x.id===bp.id);
+assert.equal((await call('care@example.test',photoBase+'/'+ba.id+'/'+ba.photos[0].id)).status,200);
+assert.equal((await opSave(owner,'assetArchive',{id:fa.id,reason:'Baja de prueba'})).status,200);
+assert.equal((await call('care@example.test',fisUrl)).status,404);assert.equal((await call(owner,fisUrl)).status,200);
+assert.equal((await postPhotos(owner,{...fisio,id:fa.id})).status,400);
+// Storage failure on second upload must not create the new record or leave uploaded bytes.
+const oldPut=env.BUCKET.put;let attempt=0;const failureRev=row.rev,failureSize=blobs.size;
+env.BUCKET.put=async(key,data,opts)=>{if(++attempt===2)throw Error('simulated storage failure');return oldPut(key,data,opts)};
+try{assert.equal((await postPhotos(owner,{...office,name:'Fallo simulado'},{files:[{bytes:png,name:'a.png',type:'image/png'},{bytes:png,name:'b.png',type:'image/png'}]})).status,503);assert.equal(row.rev,failureRev);assert.equal(blobs.size,failureSize);}finally{env.BUCKET.put=oldPut;}
+// Concurrent save: known failed compare-and-swap removes only the just-uploaded object.
+env.BUCKET.put=async(key,data,opts)=>{await oldPut(key,data,opts);row={...row,rev:row.rev+1}};
+try{assert.equal((await postPhotos(owner,{...office,name:'Conflicto simulado'})).status,409);assert.equal(blobs.size,failureSize);assert(!JSON.parse(row.body).operations.assets.some(x=>x.name==='Conflicto simulado'));}finally{env.BUCKET.put=oldPut;}
+assert.equal(JSON.stringify(JSON.parse(row.body).records),finance);
+console.log('PASS inventory stationery, evidence creation and edits, protected scoped retrieval, retries, invalid file validation, archived permissions, storage failure and CAS rollback, no finance changes');
+}
