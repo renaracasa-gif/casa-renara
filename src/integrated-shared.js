@@ -7,11 +7,11 @@ function periodDates(month,half){const [y,m]=month.split('-').map(Number);return
 function formatDMY(d){if(!d)return 'Fecha por confirmar';const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(d);if(!m)return String(d);return m[3]+'/'+m[2]+'/'+(+m[1]>=1970&&+m[1]<=2069?m[1].slice(2):m[1])}
 function shortDateText(value){return String(value??'').replace(/\b(\d{2})\/(\d{2})\/(\d{4})\b/g,(all,d,m,y)=>formatDMY(y+'-'+m+'-'+d)).replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g,(all,y,m,d)=>formatDMY(y+'-'+m+'-'+d))}
 function periodTitle(p){const m=/^(\d{4}-\d{2}) Q([12])$/.exec(p||'');if(!m)return p||'';const dates=periodDates(m[1],+m[2]);return (m[2]==='1'?'Primera':'Segunda')+' quincena de '+new Intl.DateTimeFormat('es-MX',{month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(m[1]+'-01T12:00:00Z'))+' ('+formatDMY(dates.start)+' al '+formatDMY(dates.end)+')'}
-// Receipt dates are due-to-due (not payment-date-to-day-before).
+// Receipt periods run from the previous due date through the day before the next due date.
 function receiptISO(value){const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(value||'');if(!m)return '';const dt=new Date(value+'T12:00:00Z');return Number.isFinite(dt.getTime())&&dt.toISOString().slice(0,10)===value?value:''}
 function receiptFullDate(value){const iso=receiptISO(value);return iso?iso.slice(8,10)+'/'+iso.slice(5,7)+'/'+iso.slice(0,4):''}
 function receiptMonthDay(month,offset,day){const [y,m]=month.split('-').map(Number),date=new Date(Date.UTC(y,m-1+offset,1)),last=new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+1,0)).getUTCDate();date.setUTCDate(Math.min(day,last));return date.toISOString().slice(0,10)}
-function monthCoverage(start){return {start,end:receiptMonthDay(start.slice(0,7),1,+start.slice(8,10))}}
+function monthCoverage(start){return {start,end:receiptPreviousDay(receiptMonthDay(start.slice(0,7),1,+start.slice(8,10)))}}
 function receiptPreviousDay(iso){const d=new Date(iso+'T12:00:00Z');d.setUTCDate(d.getUTCDate()-1);return d.toISOString().slice(0,10)}
 function receiptIsMonthly(r){return r.kind==='Cobro'&&[r.category,...(r.concepts||[]).map(c=>c.category)].some(c=>['mensualidad','anticipo'].includes(normalized(c)))}
 function receiptStoredRange(r){
@@ -30,7 +30,7 @@ function receiptMonthlyDefault(s,r){
  const inferred=prior&&+prior.start.slice(8,10);
  const anchor=configured>=2&&configured<=31?configured:inferred||((configured===1)?1:0);
  if(anchor<1||anchor>31)return null;
- let start=receiptMonthDay(r.period,-1,anchor),end=receiptMonthDay(r.period,0,anchor);
+ let start=receiptMonthDay(r.period,-1,anchor),end=receiptPreviousDay(receiptMonthDay(r.period,0,anchor));
  if(receiptISO(resident.start)&&resident.start>start&&resident.start<=end)start=resident.start;
  return {start,end};
 }
@@ -39,17 +39,16 @@ function receiptCoverage(s,r){
  if(!receiptIsMonthly(r))return stored;
  const automatic=receiptMonthlyDefault(s,r);
  if(stored){
-  const legacyNext=monthCoverage(stored.start).end;
-  // Preserve custom ranges; reinterpret only the previous automatic day-before convention.
-  if(!r.coverageReason&&stored.end===receiptPreviousDay(legacyNext)){
-   const end=automatic&&automatic.start===stored.start?automatic.end:legacyNext;
-   return {start:stored.start,end};
-  }
+  const computed=automatic&&automatic.start===stored.start?automatic:monthCoverage(stored.start);
+  const next=receiptMonthDay(stored.start.slice(0,7),1,+stored.start.slice(8,10));
+  // Correct only automatic ranges from the short-lived inclusive-end release.
+  // Explicit exceptional periods remain unchanged, and no financial record is rewritten.
+  if(!r.coverageReason&&(stored.end===superDateAdd(computed.end,1)||stored.end===next))return computed;
   return stored;
  }
  return automatic;
 }
-function receiptRangeText(range){return range?receiptFullDate(range.start)+' a '+receiptFullDate(range.end):''}
+function receiptRangeText(range){return range?receiptFullDate(range.start)+' al '+receiptFullDate(range.end):''}
 
 function incomePart(r,category){if(r.voided)return 0;return r.concepts?.length?moneyTotal(r.concepts.filter(x=>x.category===category)):r.category===category?r.amount||0:0}
 function shiftPaid(s,shift){let total=0;for(const r of s.records){if(r.voided)continue;if(r.allocations)total+=moneyTotal(r.allocations.filter(a=>a.type==='shift'&&a.id===shift.id));else if(r.shiftIds?.includes(shift.id)||shift.payment===r.id)total+=shift.legacyPaidAmount??shift.amount??0}return centsRound(total+moneyTotal(loanPayrollCreditEntries(s,'shift',shift.id)))}
