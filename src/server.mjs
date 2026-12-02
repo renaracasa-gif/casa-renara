@@ -193,6 +193,22 @@ export default {async fetch(req,env){
  if(path==='/api/ops/asset-photos'||path.startsWith('/api/ops/asset-photos/'))return await evidencePhotoRoute(req,env,s,row,db,u,role);
  if(path==='/api/ops/activity-photos'||path.startsWith('/api/ops/activity-photos/'))return await evidencePhotoRoute(req,env,s,row,db,u,role,true);
  if(role!=='Administración')return json({error:'Acceso reservado a administración.'},403);
+ // Read-only, authenticated PDF delivery; no folio allocation, payment write or storage dependency.
+ if(path.startsWith('/api/resident-receipt/')&&req.method==='GET'){
+  const id=decodeURIComponent(path.slice('/api/resident-receipt/'.length));
+  const r=(s.records||[]).find(x=>String(x.id)===id&&x.kind==='Cobro'&&x.folio&&!x.voided&&x.receiptStatus!=='Cancelado');
+  if(!r)return json({error:'Comprobante no disponible o cancelado.'},404);
+  const filename=String(r.folio).replace(/[^a-zA-Z0-9_-]/g,'-')+'.pdf';
+  try{
+   let blob;
+   if(r.folio===s.renaraPrivate?.legacyOriginalFolio&&!r.history?.length&&env.BUCKET){
+    const old=await env.BUCKET.get('legacy/original.pdf');
+    if(old){const bytes=await new Response(old.body).arrayBuffer();if(new TextDecoder().decode(bytes.slice(0,5))==='%PDF-')blob=bytes;}
+   }
+   if(!blob)blob=await residentPaymentReceiptBlob(r,s,{pdfLib:receiptPDFLib,logo:receiptLogoBytes()});
+   return new Response(blob,{headers:{'content-type':'application/pdf','content-disposition':(u.searchParams.has('download')?'attachment':'inline')+'; filename="'+filename+'"','cache-control':'private, no-store','x-content-type-options':'nosniff'}});
+  }catch{return json({error:'No se pudo generar el comprobante. El pago registrado no ha cambiado.'},503);}
+ }
  if(path==='/api/staff-documents'||path.startsWith('/api/staff-documents/'))return await staffDocumentRoute(req,env,s,row,db,u);
  if(path==='/api/archive'||path==='/api/original'){const key=path==='/api/archive'?'legacy/archive.json':'legacy/original.pdf';const obj=await env.BUCKET.get(key);return obj?new Response(obj.body,{headers:{'content-type':path==='/api/archive'?'application/json':'application/pdf','cache-control':'private, no-store','x-content-type-options':'nosniff'}}):json({error:'Archivo histórico pendiente de restauración.'},404);}
  if(path.startsWith('/api/attachment/')){const id=path.split('/').pop();requireValue(/^[a-f0-9-]{36}$/.test(id),'Adjunto inválido.');if(req.method==='POST'){const data=await req.arrayBuffer(),b=new Uint8Array(data);requireValue(data.byteLength>0&&data.byteLength<=10e6,'Adjunta JPG, PNG o PDF de hasta 10 MB.');const type=b[0]===255&&b[1]===216?'image/jpeg':b[0]===137&&b[1]===80&&b[2]===78&&b[3]===71?'image/png':String.fromCharCode(...b.slice(0,5))==='%PDF-'?'application/pdf':'';requireValue(type,'Formato no compatible. Usa JPG, PNG o PDF.');await env.BUCKET.put('attachment/'+id,data,{httpMetadata:{contentType:type}});return json({id,type});}const obj=await env.BUCKET.get('attachment/'+id);return obj?new Response(obj.body,{headers:{'content-type':obj.httpMetadata?.contentType||'application/octet-stream','cache-control':'private','x-content-type-options':'nosniff','content-disposition':u.searchParams.has('download')?'attachment':'inline'}}):json({error:'Archivo no encontrado'},404);}

@@ -1,11 +1,11 @@
 // Casa Renara's administrative receipt: vector layout, original brand asset,
 // and live payment values. No image of another resident's receipt is used.
-async function residentPaymentReceiptBlob(r,s){
- await script('/vendor/pdf-lib.min.js');
+async function residentPaymentReceiptBlob(r,s,resources={}){
+ const PDFLib=resources.pdfLib||(await script('/vendor/pdf-lib.min.js'),globalThis.PDFLib);
  const pdf=await PDFLib.PDFDocument.create(),font=await pdf.embedFont(PDFLib.StandardFonts.Helvetica),bold=await pdf.embedFont(PDFLib.StandardFonts.HelveticaBold),italic=await pdf.embedFont(PDFLib.StandardFonts.HelveticaOblique);
- const logoResponse=await fetch('/logo.png');
- if(!logoResponse.ok)throw Error('No se pudo cargar el logotipo del comprobante.');
- const logo=await pdf.embedPng(await logoResponse.arrayBuffer());
+ let logoBytes=resources.logo;
+ if(!logoBytes){const logoResponse=await fetch('/logo.png');if(!logoResponse.ok)throw Error('No se pudo cargar el logotipo del comprobante.');logoBytes=await logoResponse.arrayBuffer();}
+ const logo=await pdf.embedPng(logoBytes);
  const W=842,H=595.28,M=60, R=W-M, ink=PDFLib.rgb(.07,.07,.06),cream=PDFLib.rgb(253/255,253/255,246/255),olive=PDFLib.rgb(.46,.47,.32),sage=PDFLib.rgb(.65,.65,.51);
  const safe=v=>Array.from(String(v??'').replace(/[\r\n\t]+/g,' ').trim()).map(ch=>{try{font.encodeText(ch);return ch}catch{return '-'}}).join('');
  const conceptRows=(r.concepts?.length?r.concepts:[{category:r.category,amount:r.amount}]).map(c=>safe(c.category||'Concepto')+' · '+cash(c.amount));

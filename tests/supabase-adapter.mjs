@@ -9,7 +9,7 @@ let row={id:1,rev:5,body:JSON.stringify({records:[{id:'private-test',amount:20}]
 const j=(v,status=200)=>Response.json(v,{status});
 const objects=new Map();
 let allRequests=[];
-let recoveryUsed=false, updatedPassword=null, recoveryLogout=false, invitedPassword=null;
+let recoveryUsed=false, updatedPassword=null, recoveryLogout=false, invitedPassword=null, refreshCalls=0, localLogout=false;
 async function transport(input,init={}){
  const u=new URL(input);const method=init.method||'GET';const h=new Headers(init.headers);allRequests.push({path:u.pathname,method});
  if(u.pathname==='/auth/v1/verify'){
@@ -19,8 +19,8 @@ async function transport(input,init={}){
   recoveryUsed=true;return j({access_token:'recovery-test-token',expires_in:3600});
  }
  if(u.pathname==='/auth/v1/logout'){
-  assert.equal(method,'POST');assert(['Bearer recovery-test-token','Bearer invite-test-token'].includes(h.get('authorization')));assert.equal(u.searchParams.get('scope'),'local');
-  recoveryLogout=true;return new Response(null,{status:204});
+  assert.equal(method,'POST');assert(['Bearer recovery-test-token','Bearer invite-test-token','Bearer token-owner','Bearer token-care'].includes(h.get('authorization')));assert.equal(u.searchParams.get('scope'),'local');
+  if(h.get('authorization')==='Bearer token-owner')localLogout=true;else recoveryLogout=true;return new Response(null,{status:204});
  }
  if(u.pathname==='/auth/v1/user'){
   const token=h.get('authorization');
@@ -38,7 +38,15 @@ async function transport(input,init={}){
   return j({error:'invalid'},401);
  }
  if(u.pathname==='/auth/v1/token'){
-  const d=JSON.parse(init.body);return d.email==='owner@example.test'&&d.password==='placeholder-password'?j({access_token:'token-owner',expires_in:3600}):j({},400);
+  const d=JSON.parse(init.body);
+  if(u.searchParams.get('grant_type')==='refresh_token'){
+   refreshCalls++;
+   if(d.refresh_token==='temporary-unavailable')return j({},503);
+   if(d.refresh_token==='refresh-owner'||d.refresh_token==='rotated-owner')return j({access_token:'token-owner',refresh_token:'rotated-owner',expires_in:3600});
+   if(d.refresh_token==='refresh-care')return j({access_token:'token-care',refresh_token:'rotated-care',expires_in:3600});
+   return j({},400);
+  }
+  return d.email==='owner@example.test'&&d.password==='placeholder-password'?j({access_token:'token-owner',refresh_token:'refresh-owner',expires_in:3600}):j({},400);
  }
  assert.equal(h.get('apikey'),env.SUPABASE_SERVICE_ROLE_KEY);
  assert.equal(h.get('authorization'),'Bearer '+env.SUPABASE_SERVICE_ROLE_KEY);
@@ -123,6 +131,47 @@ for(const token of [null,'token-owner','token-care','invite-test-token']){
 assert.equal(allRequests.length,beforeRecovery);
 assert.equal(updatedPassword,null);assert.equal(invitedPassword,null);
 assert.deepEqual(JSON.parse(row.body),original);
+// Session renewal never persists passwords; it preserves authorization and handles
+// a temporary Auth failure without destroying an otherwise recoverable session.
+assert.match(login.headers.get('set-cookie'),/__Host-renara_refresh=refresh-owner; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=86400/);
+assert(localLogout);
+const refreshHeader=t=>({cookie:'__Host-renara_refresh='+t});
+const beforeRefresh=refreshCalls;
+const validAccess=await call('/api/state','token-owner');assert.equal(validAccess.status,200);assert.equal(refreshCalls,beforeRefresh);
+const renew=await call('/api/state',null,refreshHeader('refresh-owner'));
+assert.equal(renew.status,200);assert.deepEqual((await renew.json()).state.records,original.records);
+assert.match(renew.headers.get('set-cookie'),/__Host-renara_session=token-owner/);
+assert.match(renew.headers.get('set-cookie'),/__Host-renara_refresh=rotated-owner/);
+const restricted=await call('/api/state',null,refreshHeader('refresh-care'));assert.equal(restricted.status,403);assert.match(restricted.headers.get('set-cookie'),/rotated-care/);
+const expired=await call('/api/state',null,refreshHeader('expired'));assert.equal(expired.status,401);assert.match(expired.headers.get('set-cookie'),/__Host-renara_refresh=;[^,]*Max-Age=0/);
+const downtime=await call('/api/state',null,refreshHeader('temporary-unavailable'));assert.equal(downtime.status,503);assert(!downtime.headers.has('set-cookie'));
+const beforeCrossOrigin=refreshCalls;
+assert.equal((await call('/api/save',null,{...refreshHeader('refresh-owner'),origin:'https://third-party.test'},'POST','{}')).status,403);
+assert.equal(refreshCalls,beforeCrossOrigin);
+const logoutRenewed=await call('/auth/logout',null,{...refreshHeader('refresh-owner'),...originHeaders},'POST');assert.equal(logoutRenewed.status,303);assert.match(logoutRenewed.headers.get('set-cookie'),/__Host-renara_refresh=;[^,]*Max-Age=0/);
+assert.deepEqual(JSON.parse(row.body),original);
+// Historical receipts tested with fictional residents, including a missing migrated original.
+const receiptBefore={...row};
+const dummy=JSON.parse(row.body),fictional={id:'receipt-test-1',kind:'Cobro',folio:'REN-9999',person:'Residente de prueba',payer:'Familiar de prueba',category:'Mensualidad',date:'2026-12-01',period:'2026-12',amount:10500,account:'Banco',coverageStart:'2026-11-28',coverageEnd:'2026-12-27',concepts:[{category:'Mensualidad',amount:10500}],ref:'PRUEBA'};
+dummy.records.push(fictional,{...fictional,id:'cancelled',folio:'REN-9998',receiptStatus:'Cancelado'},{...fictional,id:'without-folio',folio:''},{...fictional,id:'voided',voided:true});
+dummy.renaraPrivate={legacyOriginalFolio:'REN-9999'};
+row={...row,body:JSON.stringify(dummy)};
+const receiptRoute='/api/resident-receipt/receipt-test-1',fixtureBody=row.body;
+const view=await call(receiptRoute,'token-owner');
+assert.equal(view.status,200);assert.equal(view.headers.get('content-type'),'application/pdf');assert.equal(view.headers.get('content-disposition'),'inline; filename="REN-9999.pdf"');
+assert.equal(view.headers.get('cache-control'),'private, no-store');
+const pdfLib=(await import('../dist/server/receipt-pdf-lib.js')).default;
+assert.equal((await pdfLib.PDFDocument.load(new Uint8Array(await view.arrayBuffer()))).getPageCount(),1);
+const downloadReceipt=await call(receiptRoute+'?download=1',null,refreshHeader('refresh-owner'));assert.equal(downloadReceipt.status,200);
+assert.equal(downloadReceipt.headers.get('content-disposition'),'attachment; filename="REN-9999.pdf"');assert.match(downloadReceipt.headers.get('set-cookie'),/rotated-owner/);
+assert.equal((await pdfLib.PDFDocument.load(new Uint8Array(await downloadReceipt.arrayBuffer()))).getPageCount(),1);
+for(const path of ['cancelled','without-folio','voided','nonexistent'])assert.equal((await call('/api/resident-receipt/'+path,'token-owner')).status,404);
+assert.equal((await call(receiptRoute,'token-care')).status,403);assert.equal((await call(receiptRoute,null)).status,401);
+assert.equal(row.body,fixtureBody);assert.equal(row.rev,receiptBefore.rev);
+row=receiptBefore;
+console.log('PASS resident receipt HTTP: native view and download, expired access renewed, previous folio preserved, legacy fallback, permissions, no accounting mutation');
+console.log('PASS secure refresh: two HttpOnly cookies, rotation, local logout, unavailable Auth retry, denied cross-origin updates');
+
 // Isolated historical attachment migration: cryptographic validation, admin authorization,
  // preservation of database state, and no overwrite even with different valid bytes.
 const codec=makeArchiveCodec();
@@ -216,3 +265,4 @@ row={...row,body:priorBody};
 console.log('PASS authenticated historical attachment migration: encryption, corruption rejection, authorization, no overwrite, identity mapping and verified checksum.');
 const oldRow=row;row=null;assert.equal((await call('/api/state','token-owner')).status,503);assert.equal(row,null);row=oldRow;
 console.log('PASS Supabase adapter: CAS, private object IO, token verification, rejected identity spoofing, role projection, CSRF, no automatic seed.');
+

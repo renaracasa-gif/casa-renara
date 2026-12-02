@@ -16,6 +16,16 @@ html=re.sub(r'/([a-zA-Z0-9_-]+\.(?:js|css))(?=")',version_url,html)
 ops_html=(p/'src/operations.html').read_text()
 ops_html=re.sub(r'/([a-zA-Z0-9_-]+\.(?:js|css))(?=")',version_url,ops_html)
 pre='const HTML='+json.dumps(html)+';\nconst OPS_HTML='+json.dumps(ops_html)+';\n'
+# Generate the same resident receipt layout in the Worker; no client download or
+# public PDF cache is required. Reuse the already-vendored library and brand image.
+vendor=(p/'dist/client/vendor/pdf-lib.min.js').read_text()
+(p/'dist/server/receipt-pdf-lib.js').write_text('const exports={}; const module={exports};\n'+vendor+'\nexport default module.exports;\n')
+receipt_code=(p/'dist/client/resident-receipt.js').read_text()
+amount_words=re.search(r'^function words\(n\).*$',(p/'dist/client/app.js').read_text(),re.M).group(0)
+logo=base64.b64encode((p/'dist/client/logo.png').read_bytes()).decode('ascii')
+pre="import receiptPDFLib from './receipt-pdf-lib.js';\n"+pre
+pre+="const cash=v=>v==null?'Por precisar':new Intl.NumberFormat('es-MX',{style:'currency',currency:'MXN'}).format(v);\n"+amount_words+'\n'+receipt_code+'\n'
+pre+="const receiptLogoBytes=()=>Uint8Array.from(atob("+json.dumps(logo)+"),c=>c.charCodeAt(0));\n"
 code=(p/'src/server.mjs').read_text()
 (p/'dist/server/index.js').write_text(pre+(p/'src/shared.js').read_text()+(p/'src/planning.js').read_text()+(p/'src/integrated-shared.js').read_text()+(p/'src/roster-shared.js').read_text()+(p/'src/payroll-v3.js').read_text()+(p/'src/roster-server.js').read_text()+(p/'src/november.js').read_text()+(p/'src/integrated-server.js').read_text()+(p/'src/operations-server.js').read_text()+(p/'src/planning-server.js').read_text()+(p/'src/enhanced-server.js').read_text()+code)
 (p/'dist/client/shared.js').write_text((p/'src/shared.js').read_text())
