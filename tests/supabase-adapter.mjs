@@ -107,45 +107,21 @@ const care=await call('/api/ops/state','token-care');assert.equal(care.status,20
 const invalid=await call('/auth/login',null,{'origin':'https://evil.example.test'},'POST',new URLSearchParams({email:'owner@example.test',password:'placeholder-password'}));assert.equal(invalid.status,403);
 const login=await call('/auth/login',null,{'origin':'https://renara.example.test'},'POST',new URLSearchParams({email:'owner@example.test',password:'placeholder-password'}));assert.equal(login.status,303);assert.match(login.headers.get('set-cookie'),/HttpOnly; SameSite=Strict/);assert.equal(login.headers.get('location'),'/');
 assert.equal((await call('/auth/logout','token-owner',{'origin':'https://renara.example.test'},'POST')).headers.get('set-cookie').includes('Max-Age=0'),true);
-// Recovery page & one-time code exchange must not expose tokens, passwords, or create a login session.
-const reset=await call('/reset-password');assert.equal(reset.status,200);
-const resetHtml=await reset.text();assert.match(resetHtml,/Cambiar contraseña/);
-const match=resetHtml.match(/<script nonce="([^"]+)">([\s\S]+?)<\/script>/);
-assert(match);assert(reset.headers.get('content-security-policy').includes("'nonce-"+match[1]+"'"));
-const fields={'recovery_token':{},'code-fields':{},'instructions':{}};const codeInputs=[{required:true},{required:true}];let cleared=false;
-vm.runInNewContext(match[2],{URLSearchParams,location:{hash:'#type=recovery&access_token=recovery-test-token&refresh_token=not-forwarded',pathname:'/reset-password',search:''},history:{replaceState:(...args)=>{assert.equal(args[2],'/reset-password');cleared=true}},document:{getElementById:k=>fields[k],querySelectorAll:()=>codeInputs}});
-assert(cleared);assert.equal(fields.recovery_token.value,'recovery-test-token');assert.equal(fields['code-fields'].hidden,true);assert(codeInputs.every(x=>x.disabled&&!x.required));
-// Invitation links use the same verified-user password endpoint as recovery.
-const loginHtml=await (await call('/login')).text();
+// Administrative password management: old recovery routes must not contact Auth.
+const noRecovery=await call('/reset-password');assert.equal(noRecovery.status,303);assert.equal(noRecovery.headers.get('location'),'/login');
+const loginHtml=await (await call('/login')).text();assert(!loginHtml.includes('href="/reset-password"'));assert.match(loginHtml,/solicita ayuda a administración/);
 const loginScript=loginHtml.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[1];
-for (const type of ['invite','recovery']) {
- let destination;
- vm.runInNewContext(loginScript,{URLSearchParams,location:{hash:'#type='+type+'&access_token=example-session&refresh_token=not-forwarded',replace:v=>{destination=v}},history:{replaceState(){assert.fail('valid link lost')}}});
- assert.equal(destination,'/reset-password#type='+type+'&access_token=example-session');
+for(const type of ['invite','recovery']){
+ let cleared=false;vm.runInNewContext(loginScript,{location:{hash:'#type='+type+'&access_token=fictional',pathname:'/login',search:'',replace(){assert.fail('token forwarded')}},history:{replaceState(...a){assert.equal(a[2],'/login');cleared=true}}});assert(cleared);
 }
-const inviteFields={'recovery_token':{},'code-fields':{},'instructions':{}};
-let inviteCleared=false;
-vm.runInNewContext(match[2],{URLSearchParams,location:{hash:'#type=invite&access_token=invite-test-token&refresh_token=not-forwarded',pathname:'/reset-password',search:''},history:{replaceState:(...a)=>{assert.equal(a[2],'/reset-password');inviteCleared=true}},document:{getElementById:k=>inviteFields[k],querySelectorAll:()=>[{required:true}]}});
-assert(inviteCleared);assert.equal(inviteFields.recovery_token.value,'invite-test-token');assert.match(inviteFields.instructions.textContent,/Invitación/);
-
-
-const recoveryForm=(extra={})=>new URLSearchParams({email:'owner@example.test',code:'123456',password:'placeholder-new-password',confirm:'placeholder-new-password',...extra});
-assert.equal((await call('/auth/recover',null,{'origin':'https://evil.example.test'},'POST',recoveryForm())).status,403);
 const beforeRecovery=allRequests.length;
-assert.equal((await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({confirm:'different-password'}))).status,400);
+for(const token of [null,'token-owner','token-care','invite-test-token']){
+ const f=new URLSearchParams({recovery_token:'recovery-test-token',password:'placeholder-new-password',confirm:'placeholder-new-password'});
+ assert.equal((await call('/auth/recover',token,originHeaders,'POST',f)).status,403);
+ assert.equal((await call('/reset-password',token,originHeaders,'POST',f)).status,403);
+}
 assert.equal(allRequests.length,beforeRecovery);
-assert.equal((await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({code:'999999'}))).status,400);
-assert.equal(updatedPassword,null);
-const recovered=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm());
-assert.equal(recovered.status,303);assert.equal(recovered.headers.get('location'),'/login?reset=1');assert.match(recovered.headers.get('set-cookie'),/Max-Age=0/);
-assert(!recovered.headers.get('set-cookie').includes('recovery-test-token'));
-assert.equal(updatedPassword,'placeholder-new-password');assert.equal(recoveryLogout,true);
-assert.equal((await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm())).status,400);
-const standardLink=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({email:'',code:'',recovery_token:'recovery-test-token'}));assert.equal(standardLink.status,303);
-const inviteResponse=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({email:'',code:'',recovery_token:'invite-test-token'}));
-assert.equal(inviteResponse.status,303);assert.equal(inviteResponse.headers.get('location'),'/login?reset=1');assert.equal(invitedPassword,'placeholder-new-password');assert.match(inviteResponse.headers.get('set-cookie'),/Max-Age=0/);
-const invalidLink=await call('/auth/recover',null,{'origin':'https://renara.example.test'},'POST',recoveryForm({email:'',code:'',recovery_token:'invalid-token'}));assert.equal(invalidLink.status,400);
-assert.match(await (await call('/login?reset=1')).text(),/Contraseña actualizada/);
+assert.equal(updatedPassword,null);assert.equal(invitedPassword,null);
 assert.deepEqual(JSON.parse(row.body),original);
 // Isolated historical attachment migration: cryptographic validation, admin authorization,
  // preservation of database state, and no overwrite even with different valid bytes.
