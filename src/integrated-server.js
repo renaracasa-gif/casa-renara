@@ -53,6 +53,9 @@ function integratedAction(s,action,d,actor){
  if(Number.isInteger(d.staffIndex))requireValue(old&&old.name===d.oldName,'La ficha cambió. Vuelve a abrirla.');
  requireValue(old&&d.name.trim()===old.name||!s.staff.some(x=>x!==old&&!x.archived&&normalized(x.name)===normalized(d.name)),'Ya existe ese nombre. Edita la ficha existente.');for(const k of ['base','rate','daily'])money(d[k],true);
  requireValue(['Por configurar','Base','Eventual o externo','Exclusivo para guardias'].includes(d.contractType)&&['Por día o guardia','Quincenal'].includes(d.payMode),'Configura contratación y pago.');
+ // The hire date is an independent profile field; legacy clients may omit it.
+ const hireDateProvided=Object.prototype.hasOwnProperty.call(d,'hireDate');
+ if(hireDateProvided){requireValue(typeof d.hireDate==='string','Revisa la fecha de alta.');if(d.hireDate)date(d.hireDate);}
  const newName=d.name.trim();
  if(old&&old.name!==newName){
   requireValue(!s.staff.some(x=>x!==old&&!x.archived&&x.name===old.name),'Hay fichas con el mismo nombre. Retira primero la duplicada antes de cambiar el nombre compartido.');
@@ -60,7 +63,7 @@ function integratedAction(s,action,d,actor){
   for(const key of ['shifts','attendance','payrollPlans','rosterRules','terminations'])for(const row of s[key]||[])if(row.person===previous)edit(row,{person:newName},'Corrección de nombre del colaborador: '+previous);
   for(const row of s.records)if(row.kind==='Nómina'&&row.person===previous){const allocations=row.allocations?.map(a=>({...a,detail:a.detail?{...a.detail,person:newName}:a.detail}));edit(row,{person:newName,...(allocations?{allocations}:{})},'Corrección de nombre del colaborador: '+previous);}
  }
- const values={payFrequency:['Semanal','Quincenal','Por día'].includes(d.payFrequency)?d.payFrequency:old?.payFrequency||'Quincenal',name:newName,previousNames:old&&old.name!==newName?[...new Set([...(old.previousNames||[]),old.name])]:old?.previousNames||[],contractType:d.contractType,payMode:d.payMode,base:d.base,rate:d.rate,daily:d.daily,phone:d.phone||'',note:d.note||'',legalConcepts:d.legalConcepts||'',active:d.active!==false};if(old){edit(old,values,'Actualización de ficha');if(projected)s.staff.push(old);}else s.staff.push({...values,...stamp()});return true;
+ const values={payFrequency:['Semanal','Quincenal','Por día'].includes(d.payFrequency)?d.payFrequency:old?.payFrequency||'Quincenal',name:newName,previousNames:old&&old.name!==newName?[...new Set([...(old.previousNames||[]),old.name])]:old?.previousNames||[],contractType:d.contractType,payMode:d.payMode,base:d.base,rate:d.rate,daily:d.daily,phone:d.phone||'',note:d.note||'',legalConcepts:d.legalConcepts||'',active:d.active!==false,...(hireDateProvided?{hireDate:d.hireDate}:{})};if(old){edit(old,values,'Actualización de ficha');if(projected)s.staff.push(old);}else s.staff.push({...values,...stamp()});return true;
  }
  if(action==='calendarDay'){
   date(d.date);d={...d,reason:d.reason?.trim()||'Actualización de asistencia desde el calendario'};requireValue(Array.isArray(d.rows)&&d.rows.length<=100,'Revisa las asignaciones.');
