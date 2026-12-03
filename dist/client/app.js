@@ -40,6 +40,34 @@ function balances(){if(!state.cut)return null;let b={Efectivo:state.cut.Efectivo
 function due(r,m){const [y,mo]=m.split('-').map(Number),day=Math.min(r.day,new Date(y,mo,0).getDate());return m+'-'+String(day).padStart(2,'0')}
 function monthly(r,m){return residentMonthly(state,r,m,today())}
 const currentResidents=()=>state.residents.filter(r=>r.active&&r.stayMode!=='Por día'&&r.start.slice(0,7)<=month());
+// Reconcile contractual principal by the payment's assigned period, not its cash date.
+// Amounts beyond each resident's fee remain visible separately, never reducing another's balance.
+function monthlyReconciliation(s,residents,m,asOf){
+ const totals={expected:0,early:0,during:0,later:0,undated:0,pending:0,surplus:0,lateOwes:0,lateUncertain:0};
+ for(const r of residents){
+  const balance=residentMonthly(s,r,m,asOf),buckets={early:0,during:0,later:0,undated:0};
+  totals.expected+=balance.fee;totals.pending+=balance.capital;totals.lateOwes+=balance.lateOwes;if(balance.lateUncertain)totals.lateUncertain++;
+  for(const p of s.records||[]){
+   if(p.person!==r.name||p.period!==m)continue;
+   const amount=residentPrincipalPart(p),date=receiptISO(p.date);if(!amount||date&&date>asOf)continue;
+   const key=!date?'undated':date.slice(0,7)<m?'early':date.slice(0,7)===m?'during':'later';buckets[key]+=amount;
+  }
+  let left=balance.fee;
+  for(const key of ['early','during','later','undated']){const covered=Math.max(0,Math.min(left,centsRound(buckets[key])));totals[key]+=covered;left=centsRound(left-covered);totals.surplus+=centsRound(buckets[key]-covered);}
+ }
+ for(const key of Object.keys(totals))totals[key]=centsRound(totals[key]);
+ return totals;
+}
+function monthlyReconciliationSection(s,residents,m,asOf){
+ const t=monthlyReconciliation(s,residents,m,asOf),covered=centsRound(t.early+t.during+t.later+t.undated),notes=[];
+ if(t.later)notes.push('Cobrado después del periodo: '+cash(t.later));
+ if(t.undated)notes.push('Abonos del periodo sin fecha confirmada: '+cash(t.undated));
+ if(t.surplus)notes.push('Abonos que exceden las cuotas: '+cash(t.surplus)+' (no descontados de otras mensualidades)');
+ if(t.lateOwes)notes.push('Recargos pendientes: '+cash(t.lateOwes)+' · total pendiente con recargos: '+cash(t.pending+t.lateOwes));
+ if(t.lateUncertain)notes.push('Hay recargos por confirmar debido a pagos sin fecha.');
+ return sec('Mensualidades del periodo · '+m,'<p class="muted">Cuotas ordinarias del mes seleccionado, independientemente de la fecha en que se recibieron los pagos. No incluye inscripciones ni otros servicios.</p><div class="grid">'+card('Mensualidades esperadas',cash(t.expected))+card('Cobrado anticipadamente',cash(t.early))+card('Cobrado durante el mes',cash(t.during))+card('Mensualidades pendientes',cash(t.pending))+'</div><p class="muted">Total de mensualidades cubiertas del periodo: <strong>'+cash(covered)+'</strong> · '+residents.length+' residente(s) mensual(es).</p>'+notes.map(n=>'<p class="muted">'+esc(n)+'</p>').join(''));
+}
+
 function render(){
  const navScroll=$('nav').scrollTop;
  $('nav').innerHTML=pages.map(t=>'<button data-cmd="page" data-id="'+t+'" class="'+(t===tab?'active':'')+'">'+t+'</button>').join('');
@@ -48,7 +76,7 @@ function render(){
  if(renderEnhanced())return;
  const rs=activeRecords(),b=balances();
  const quick=actions(btn('Registrar cobro','income','',true),btn('Registrar compra','expense'),btn('Mover dinero','transfer'));
- if(tab==='Inicio'){const expense=sum(rs.filter(x=>['Gasto','Nómina','Anticipo al personal','Préstamo al personal'].includes(x.kind)));content.innerHTML='<div class="hero"><div><small>Disponible en caja y banco</small><br><b>'+esc(b?cash(b.Efectivo+b.Banco):'Pendiente de corte')+'</b><p>'+(b?'Desde el cierre del '+fmt(state.cut.date)+(b.pending?' · '+b.pending+' registros por conciliar':''):'Registra un corte con los saldos de ambas cuentas.')+'</p></div><div class="side"><span>Efectivo　'+(b?cash(b.Efectivo):'—')+'</span><span>Banco　'+(b?cash(b.Banco):'—')+'</span><div>'+btn('Registrar corte','cut')+'</div></div></div>'+quick+flowCards()+'<div class="grid">'+card('Ingresos con fecha',cash(sum(rs.filter(x=>x.kind==='Cobro'))))+card('Salidas: gastos, nómina y préstamos',cash(expense))+card('Mensualidades por cobrar',cash(currentResidents().reduce((a,r)=>a+monthly(r,month()).owes,0)))+'</div>'+sec('Últimos movimientos del mes',movements(order(rs).slice(0,8)))}
+ if(tab==='Inicio'){const expense=sum(rs.filter(x=>['Gasto','Nómina','Anticipo al personal','Préstamo al personal'].includes(x.kind)));content.innerHTML='<div class="hero"><div><small>Disponible en caja y banco</small><br><b>'+esc(b?cash(b.Efectivo+b.Banco):'Pendiente de corte')+'</b><p>'+(b?'Desde el cierre del '+fmt(state.cut.date)+(b.pending?' · '+b.pending+' registros por conciliar':''):'Registra un corte con los saldos de ambas cuentas.')+'</p></div><div class="side"><span>Efectivo　'+(b?cash(b.Efectivo):'—')+'</span><span>Banco　'+(b?cash(b.Banco):'—')+'</span><div>'+btn('Registrar corte','cut')+'</div></div></div>'+quick+monthlyReconciliationSection(state,currentResidents(),month(),today())+flowCards()+sec('Movimientos de caja del mes','<p class="muted">Ingresos y salidas por la fecha real del movimiento, aunque correspondan a otro periodo.</p><div class="grid">'+card('Ingresos con fecha',cash(sum(rs.filter(x=>x.kind==='Cobro'))))+card('Salidas: gastos, nómina y préstamos',cash(expense))+'</div>')+sec('Últimos movimientos del mes',movements(order(rs).slice(0,8)))}
  if(tab==='Movimientos'){content.innerHTML=quick+actions(btn('Ver sin fecha','undated'),btn('Registrar corte','cut'))+sec('Movimientos del mes',movements(order(rs)))}
  if(tab==='Residentes'){content.innerHTML=actions(btn('Registrar cobro','income','',true),btn('Añadir residente','resident'),btn('Estancia por día y pago','dayStay'),btn('Agregar cargo','charge'))+sec('Mensualidades de '+month(),tbl(['Residente','Vencimiento','Cuota','Falta por pagar del mes','Estado',''],currentResidents().map(r=>{const m=monthly(r,month());return [esc(r.name),fmt(m.d),cash(m.fee),cash(m.owes),esc(m.status),btn('Ver cuenta','account',r.name)]})))+sec('Estancias por día · '+month(),dayStayTable())+sec('Directorio',state.residents.map(r=>btn(r.name+(r.active?'':' · Inactivo'),'resident',r.name)).join(' '))}
  if(tab==='Nómina y guardias'){const sh=state.shifts.filter(x=>x.date.startsWith(month())).sort((a,b)=>b.date.localeCompare(a.date));content.innerHTML=actions(btn('Pagar nómina o guardias','payroll','',true),btn('Registrar guardia','shift'),btn('Cambiar varias guardias','bulk'),btn('Personal y tarifas','employees'))+calendars()+sec('Guardias del mes',tbl(['Fecha','Turno','Colaborador','Estado','Tarifa',''],sh.map(x=>[fmt(x.date),esc(x.slot||'Noche'),esc(x.person),esc(x.status),x.amount?cash(x.amount):'Por definir',btn('Editar','shift',x.id)])))+sec('Pagos con fecha',movements(order(rs.filter(x=>x.kind==='Nómina'))))}
