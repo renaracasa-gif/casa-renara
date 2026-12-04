@@ -150,23 +150,34 @@ function opsPantryLink(s,p){
  return catalog.find(x=>x.unit===p.unit&&(p.productId?x.id===p.productId:normalized(x.name)===normalized(p.name)))||null;
 }
 const opsPantryStatus=p=>p.quantity===0?'Agotado':p.quantity<=p.minimum?'Por agotarse':'Disponible';
+const opsRequestOpen=r=>['Pendiente','Pospuesta','Aprobada'].includes(r.status);
+function opsCanCancelRequest(r,actor){
+ if(!r||r.status==='Cancelada'||r.listId||r.depletionId||opsIsPharmacy(r)||!['Solicitud','Por agotarse','Agotado'].includes(r.type))return false;
+ return actor.role==='Administración'||actor.role==='Encargada'&&opsRequestOpen(r)&&!!actor.email&&opsEmail(r.createdBy?.email||r.createdBy)===opsEmail(actor.email);
+}
+function opsPantryDuplicate(s,items,p){
+ const link=opsPantryLink(s,p),name=link?.name||p.name;
+ return items.some(x=>x.id!==p.id&&!x.archived&&(link&&opsPantryLink(s,x)?.id===link.id||normalized(opsPantryLink(s,x)?.name||x.name)===normalized(name)));
+}
+const opsPantryLinkedPending=(s,p)=>(s.operations?.requests||[]).some(r=>r.pantryId===p.id&&opsRequestOpen(r));
+
 function opsPantryPending(s,p){
  const link=opsPantryLink(s,p);
- return (s.operations?.requests||[]).find(r=>r.category==='Alimentos'&&['Solicitud','Por agotarse','Agotado'].includes(r.type)&&['Pendiente','Pospuesta','Aprobada'].includes(r.status)&&(r.pantryId===p.id||link&&r.productId===link.id||(!r.productId&&r.unit===p.unit&&normalized(r.product)===normalized(link?.name||p.name))));
+ return (s.operations?.requests||[]).find(r=>r.category==='Alimentos'&&['Solicitud','Por agotarse','Agotado'].includes(r.type)&&opsRequestOpen(r)&&(r.pantryId===p.id||link&&r.productId===link.id||(!r.productId&&r.unit===p.unit&&normalized(r.product)===normalized(link?.name||p.name))));
 }
-function opsPantryView(s,p){
- const link=opsPantryLink(s,p),pending=opsPantryPending(s,p);
- return {id:p.id,productId:link?.id||'',name:link?.name||p.name,unit:p.unit,quantity:p.quantity,minimum:p.minimum,at:p.at,note:p.note,updatedBy:p.updatedBy,updatedAt:p.updatedAt,status:opsPantryStatus(p),pendingNotice:pending?{id:pending.id,status:pending.status,type:pending.type}:null,history:(p.history||[]).map(h=>({quantity:h.quantity,minimum:h.minimum,at:h.at,note:h.note,by:h.by,recordedAt:h.recordedAt}))};
+function opsPantryView(s,p,actor){
+ const link=opsPantryLink(s,p),pending=p.archived?null:opsPantryPending(s,p);
+ return {id:p.id,productId:link?.id||'',name:link?.name||p.name,unit:p.unit,quantity:p.quantity,minimum:p.minimum,at:p.at,note:p.note,updatedBy:p.updatedBy,updatedAt:p.updatedAt,status:p.archived?'Eliminado':opsPantryStatus(p),archived:!!p.archived,archivedAt:p.archivedAt||'',archivedBy:p.archivedBy||'',archiveReason:p.archiveReason||'',archiveHistory:(p.archiveHistory||[]).map(h=>({kind:h.kind,reason:h.reason,at:h.at,by:h.by})),hasLinkedNotice:opsPantryLinkedPending(s,p),pendingNotice:pending?{id:pending.id,status:pending.status,type:pending.type,canCancel:opsCanCancelRequest(pending,actor)}:null,history:(p.history||[]).map(h=>({quantity:h.quantity,minimum:h.minimum,at:h.at,note:h.note,by:h.by,recordedAt:h.recordedAt}))};
 }
 function opsView(s,role,actor={role},week,indicatorMonth){
  const o=s.operations||{},admin=role==='Administración',manager=role==='Encargada',full=admin||manager;
  const team=teamView(s,actor,week,indicatorMonth);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],assets:[],assetResidents:[],stockEvents:[],pantry:[]};
  const visiblePharmacy=(o.pharmacy||[]).filter(p=>opsVisiblePharmacy(s,p,admin));
  const requests=(o.requests||[]).filter(r=>(full||opsIsPharmacy(r))&&(admin||!r.pharmacyId||visiblePharmacy.some(p=>p.id===r.pharmacyId))).map(r=>{
-  const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,pantryId:r.pantryId,quantity:r.quantity,unit:r.unit,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,addedToList:!!r.listId,depletionRecorded:!!r.depletionId};
+  const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,pantryId:r.pantryId,quantity:r.quantity,unit:r.unit,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,addedToList:!!r.listId,depletionRecorded:!!r.depletionId,canCancel:opsCanCancelRequest(r,actor),cancelReason:r.cancelReason,cancelledAt:r.cancelledAt,cancelledBy:r.cancelledBy};
   if(admin&&r.type==='Desperdicio'&&r.productId&&r.quantity!=null){const p=(s.superProducts||[]).find(p=>p.id===r.productId),st=p&&superStats(s,p);if(st?.price!=null&&p.unit===r.unit)v.estimatedCost=centsRound(st.price*r.quantity)}return v;
  });
- return {role,team,requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p)):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
+ return {role,team,requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p,actor)):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
  pharmacy:visiblePharmacy.map(p=>admin?{...p,category:opsMedicationCategory(p.category),stock:opsStock(p)}:{id:p.id,scope:p.scope,resident:p.resident,category:opsMedicationCategory(p.category),name:p.name,strength:p.strength,unit:p.unit,minimum:p.minimum,dailyUse:p.dailyUse,regimen:p.regimen,note:p.note,lots:p.lots,stock:opsStock(p)}),
  assets:(o.assets||[]).filter(a=>opsAssetVisible(s,a,admin)).map(a=>opsAssetView(s,a,admin)),assetResidents:(admin?(s.residents||[]):opsResidents(s)).map(r=>({name:r.name,active:opsResidents(s).some(x=>x.name===r.name)})),
  stockEvents:full?(o.stockEvents||[]).filter(e=>admin||visiblePharmacy.some(p=>p.id===e.productId)).map(e=>{const {cost,store,...rest}=e;return admin?e:rest}):[],
@@ -190,6 +201,7 @@ function opsApply(s,action,d,actor){
  if(action==='pantrySave'){
   requireValue(full,'Solo Administración y Encargada gestionan la despensa.');
   const pantry=o.pantry||[],old=d.id?find(pantry,d.id):null;
+  requireValue(!old?.archived,'Restaura el producto antes de actualizarlo.');
   const chosen=!old&&d.productId?opsPantryCatalog(s).find(p=>p.id===d.productId):null;
   requireValue(old||!d.productId||chosen,'Selecciona un alimento del catálogo.');
   const name=old?.name||chosen?.name||opsRequireText(d.name,'Indica el producto.',150);
@@ -198,7 +210,7 @@ function opsApply(s,action,d,actor){
   requireValue(!old||(!d.unit||d.unit===old.unit)&&(!d.productId||d.productId===old.productId),'No cambies la unidad ni el producto de un conteo existente.');
   const link=opsPantryLink(s,{name,unit,productId:old?.productId||chosen?.id||''});
   requireValue(old||link||!(s.superProducts||[]).some(p=>normalized(p.name)===normalized(name)),'El producto ya está en el catálogo con otra categoría o unidad. Revisa el catálogo.');
-  requireValue(!pantry.some(p=>p!==old&&(link&&opsPantryLink(s,p)?.id===link.id||normalized(opsPantryLink(s,p)?.name||p.name)===normalized(link?.name||name))),'Ese producto ya tiene una ficha de despensa. Actualiza sus existencias.');
+  requireValue(!opsPantryDuplicate(s,pantry,{id:old?.id||id,name,unit,productId:link?.id||old?.productId||''}),'Ese producto ya tiene una ficha de despensa. Actualiza sus existencias.');
   const quantity=opsNumber(d.quantity,'Indica la cantidad física actual (puede ser cero).',{zero:true}),minimum=opsNumber(d.minimum,'Indica un mínimo válido (puede ser cero).',{zero:true}),at=opsAt(d.at);
   requireValue(unit!=='pza'||Number.isInteger(quantity)&&Number.isInteger(minimum),'Para piezas, indica números enteros.');
   requireValue(!old||at>=old.at,'El conteo no puede ser anterior al último registro.');
@@ -208,6 +220,7 @@ function opsApply(s,action,d,actor){
  }else if(action==='pantryNotify'){
   requireValue(full,'Solo Administración y Encargada pueden avisar sobre despensa.');
   const p=find(o.pantry||[],d.id),existing=opsPantryPending(s,p);
+  requireValue(!p.archived,'El producto se eliminó de la despensa.');
   requireValue(!existing,'Ya hay una solicitud o aviso abierto de este producto. Revisa Solicitudes.');
   const link=opsPantryLink(s,p),type=opsPantryStatus(p)==='Disponible'?'Solicitud':opsPantryStatus(p);
   const quantity=opsNumber(d.quantity,'Indica la cantidad que se solicita.',{optional:type!=='Solicitud'});
@@ -216,6 +229,20 @@ function opsApply(s,action,d,actor){
   o.requests.push({id,pantryId:p.id,type,category:'Alimentos',product:link?.name||p.name,productId:link?.id||'',pharmacyId:'',quantity,unit:p.unit,at:superNow(),reason:'Reposición de despensa',note:'Conteo físico: '+p.quantity+' '+p.unit+' ('+p.at.replace('T',' ')+'); mínimo: '+p.minimum+' '+p.unit+'. '+opsText(d.note,300),status:'Pendiente',...stamp});
   // Neither a count nor a replenishment notice proves when a product ran out.
   // No consumption cycle, acquisition or financial movement is created here.
+ }else if(action==='pantryArchive'||action==='pantryRestore'){
+  requireValue(full,'Solo Administración y Encargada gestionan la despensa.');
+  const items=o.pantry||[],p=find(items,d.id),archiving=action==='pantryArchive';
+  requireValue(!!p.archived!==archiving,archiving?'El producto ya está eliminado.':'El producto ya está activo.');
+  requireValue(!archiving||!opsPantryLinkedPending(s,p),'Cancela o atiende primero el aviso de reposición vinculado.');
+  requireValue(archiving||!opsPantryDuplicate(s,items,p),'Ya hay una ficha activa de este producto. No se puede restaurar un duplicado.');
+  const reason=opsRequireText(d.reason,'Indica el motivo.',300);
+  (p.archiveHistory??=[]).push({kind:archiving?'Eliminación':'Restauración',reason,at:stamp.createdAt,by:actor.email});
+  p.archived=archiving;p.archivedAt=archiving?stamp.createdAt:'';p.archivedBy=archiving?actor.email:'';p.archiveReason=archiving?reason:'';result=p.id;
+ }else if(action==='requestCancel'){
+  const r=find(o.requests,d.id);
+  requireValue(opsCanCancelRequest(r,actor),'No puedes eliminar este aviso. Si ya tiene una compra, un agotamiento o una lista vinculada, revisa ese registro con Administración.');
+  const reason=opsRequireText(d.reason,'Indica el motivo de eliminación.',300);
+  r.previousStatus=r.status;r.status='Cancelada';r.cancelReason=reason;r.cancelledAt=stamp.createdAt;r.cancelledBy=actor.email;result=r.id;
  }else if(action==='request'){
   requireValue(opsTypes.includes(d.type)&&opsCategories.includes(d.category),'Elige tipo y categoría.');
   requireValue(full||d.category===opsCategories[2]&&['Solicitud','Por agotarse','Agotado'].includes(d.type),'Solo puedes notificar farmacia.');
@@ -243,6 +270,7 @@ function opsApply(s,action,d,actor){
   o.requests.push(r);
  }else if(action==='decision'){
   requireValue(admin,'Solo administración autoriza solicitudes.');const r=find(o.requests,d.id);
+  requireValue(r.status!=='Cancelada','Este aviso fue eliminado. Crea una solicitud nueva si corresponde.');
   requireValue(['Aprobada','Rechazada','Pospuesta','Atendida'].includes(d.status),'Elige una decisión.');
   requireValue(!r.listId||d.status==='Atendida','La solicitud ya se incorporó a una lista.');
   r.status=d.status;r.decision=opsText(d.note);r.decidedAt=stamp.createdAt;r.decidedBy=actor.email;result=r.id;

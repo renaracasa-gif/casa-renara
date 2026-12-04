@@ -382,3 +382,74 @@ console.log('PASS inventory stationery, evidence creation and edits, protected s
  vm.runInContext('pantryNotify("a")',context);assert.match(form.html,/Cantidad que se necesita comprar/);assert.match(form.html,/No registra un gasto/);
  console.log('PASS pantry UI: physical availability and minima, status filter, catalog pick, existing count edit, pending notice and replenishment controls');
 }
+
+// Mistaken low-stock notices can be cancelled without inventing a physical count.
+{
+ const manager='manager@example.test',care='care@example.test',member='pantry-colaborador@example.test',owner='owner@example.test';
+ const save=(email,action,data,requestId=crypto.randomUUID())=>call(email,'/api/ops/save','POST',{rev:row.rev,action,data:{...data,requestId}});
+ const view=async email=>(await (await call(email,'/api/ops/state')).json()).state;
+ const now=new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date()).replace(' ','T');
+ const fixture=JSON.parse(row.body);
+ const financial=s=>JSON.stringify({records:s.records,superProducts:s.superProducts,superPurchases:s.superPurchases,superDepletions:s.superDepletions,shoppingLists:s.shoppingLists});
+ const safe=financial(fixture);
+ const fields={type:'Por agotarse',category:'Alimentos',product:'Pasta capturada por error',unit:'kg',quantity:5,at:now};
+ const res=await save(manager,'request',fields);assert.equal(res.status,200);const created=await res.json(),id=created.id;
+ assert.equal(created.state.requests.find(x=>x.id===id).canCancel,true);
+ for(const email of [care,member])assert.equal((await save(email,'requestCancel',{id,reason:'No autorizado'})).status,400);
+ assert.equal((await save(manager,'requestCancel',{id,reason:''})).status,400);
+ const outsider=await save(owner,'request',{...fields,product:'Otro aviso'});assert.equal(outsider.status,200);const unrelated=(await outsider.json()).id;
+ assert.equal((await save(manager,'requestCancel',{id:unrelated,reason:'Ajeno'})).status,400);
+ assert.equal((await view(manager)).requests.find(x=>x.id===unrelated).canCancel,false);
+ const cancelled=await save(manager,'requestCancel',{id,reason:'Era el conteo de cocina'},'cancel-mistaken-pantry-notice');assert.equal(cancelled.status,200);const n=(await cancelled.json()).state.requests.find(x=>x.id===id);
+ assert.equal(n.status,'Cancelada');assert.equal(n.cancelReason,'Era el conteo de cocina');assert.equal(n.cancelledBy,manager);assert.equal(n.canCancel,false);
+ assert.equal((await save(manager,'requestCancel',{id,reason:'Era el conteo de cocina'},'cancel-mistaken-pantry-notice')).status,200);
+ assert.equal((await save(manager,'requestCancel',{id,reason:'Duplicada'})).status,400);
+ assert.equal((await save(owner,'decision',{id,status:'Aprobada'})).status,400);
+ assert.equal((await save(owner,'requestCancel',{id:unrelated,reason:'Capturado por error'})).status,200);
+ assert.equal((await view(manager)).pantry.some(p=>p.name===fields.product),false);
+ const linkedToList=fixture.operations.requests.find(r=>r.listId&&r.category==='Alimentos');assert(linkedToList);
+ assert.equal((await save(owner,'requestCancel',{id:linkedToList.id,reason:'No borrar la lista'})).status,400);
+ // Linked depletion records are protected even if a request has not yet been approved.
+ const state=JSON.parse(row.body);state.operations.requests.push({id:'protected-depletion',type:'Agotado',category:'Alimentos',product:'Agotamiento vinculado',status:'Pendiente',depletionId:'historical-depletion',createdBy:{email:manager},at:now,unit:'kg'});row.body=JSON.stringify(state);
+ assert.equal((await save(owner,'requestCancel',{id:'protected-depletion',reason:'No alterar consumo'})).status,400);
+ assert.equal((await save(manager,'requestCancel',{id:'protected-depletion',reason:'No alterar consumo'})).status,400);
+ // Pantry removal is reversible, preserves quantities and history, and rejects duplicate restoration.
+ const item={name:'Pasta capturada por error',unit:'kg',quantity:5,minimum:1,at:now};
+ const newCount=await save(manager,'pantrySave',item);assert.equal(newCount.status,200);const pid=(await newCount.json()).id;
+ assert.equal((await save(manager,'pantrySave',{id:pid,quantity:4,minimum:1,at:now})).status,200);
+ for(const email of [care,member])assert.equal((await save(email,'pantryArchive',{id:pid,reason:'No autorizado'})).status,400);
+ assert.equal((await save(manager,'pantryArchive',{id:pid,reason:''})).status,400);
+ const notice=await save(manager,'pantryNotify',{id:pid,quantity:1});assert.equal(notice.status,200);const nid=(await notice.json()).id;
+ assert.equal((await save(manager,'pantryArchive',{id:pid,reason:'No borrar aviso'})).status,400);
+ assert.equal((await save(manager,'requestCancel',{id:nid,reason:'Aviso equivocado'})).status,200);
+ const remove=await save(manager,'pantryArchive',{id:pid,reason:'Capturado dos veces'},'pantry-delete-test');assert.equal(remove.status,200);const removed=(await remove.json()).state.pantry.find(p=>p.id===pid);
+ assert.equal(removed.archived,true);assert.equal(removed.status,'Eliminado');assert.equal(removed.quantity,4);assert.equal(removed.history[0].quantity,5);assert.equal(removed.archiveReason,'Capturado dos veces');
+ assert.equal((await save(manager,'pantryArchive',{id:pid,reason:'Capturado dos veces'},'pantry-delete-test')).status,200);
+ assert.equal((await save(manager,'pantrySave',{id:pid,quantity:2,minimum:1,at:now})).status,400);
+ assert.equal((await save(manager,'pantryNotify',{id:pid,quantity:1})).status,400);
+ const replacement=await save(manager,'pantrySave',item);assert.equal(replacement.status,200);const replacementId=(await replacement.json()).id;
+ assert.equal((await save(owner,'pantryRestore',{id:pid,reason:'Duplicado'})).status,400);
+ assert.equal((await save(manager,'pantryArchive',{id:replacementId,reason:'Conservar ficha original'})).status,200);
+ const restored=await save(owner,'pantryRestore',{id:pid,reason:'Restaurar ficha original'});assert.equal(restored.status,200);const p=(await restored.json()).state.pantry.find(p=>p.id===pid);
+ assert.equal(p.archived,false);assert.equal(p.status,'Disponible');assert.equal(p.quantity,4);assert.equal(p.archiveHistory.length,2);
+ assert.equal(financial(JSON.parse(row.body)),safe);
+ console.log('PASS pantry corrections HTTP: mistaken notice cancellation; role and ownership checks; linked list/depletion protection; no implicit count; reversible removal, archive audit, duplicate guard, unchanged ledger/purchases');
+}
+
+// Verify actual rendered controls and filtering for corrected records.
+{
+ const ui=readFileSync(new URL('../dist/client/operations-ui.js',import.meta.url),'utf8');
+ let captured;
+ const reqs=[{id:'err',product:'Arroz equivocado',type:'Por agotarse',category:'Alimentos',status:'Pendiente',canCancel:true,quantity:5,unit:'kg',at:'2026-12-04T10:00'},{id:'gone',product:'Leche cancelada',type:'Por agotarse',category:'Alimentos',status:'Cancelada',cancelReason:'Capturado por error',at:'2026-12-04T10:00',canCancel:false}];
+ const pantry=[{id:'active',name:'Pasta',quantity:5,minimum:1,unit:'kg',status:'Disponible',at:'2026-12-04T10:00'},{id:'removed',name:'Leche retirada',quantity:2,minimum:1,unit:'L',archived:true,status:'Eliminado',archiveReason:'Duplicado',at:'2026-12-04T10:00'}];
+ const context={cur:()=>({requests:reqs,pantry}),admin:()=>false,ctl:{filter:'Pendientes',pantrySearch:'',pantryFilter:'Todos'},findReq:id=>reqs.find(r=>r.id===id),dialog:(title,html,submit)=>{captured={title,html,submit}},save:()=>{}};
+ vm.createContext(context);
+ vm.runInContext(ui.slice(ui.indexOf('const E='),ui.indexOf('async function api('))+'\n'+ui.slice(ui.indexOf(' function cancelRequest('),ui.indexOf(' function menuView('))+'\n'+ui.slice(ui.indexOf(' const pantryItems='),ui.indexOf(' function assetView(')),context);
+ const pending=vm.runInContext('reqCards()',context);assert.match(pending,/Eliminar aviso/);assert.match(pending,/Arroz equivocado/);assert(!pending.includes('Leche cancelada'));
+ context.ctl.filter='Canceladas';const cancels=vm.runInContext('reqCards()',context);assert.match(cancels,/Leche cancelada/);assert.match(cancels,/Capturado por error/);assert(!cancels.includes('data-op="requestCancel"'));
+ vm.runInContext('cancelRequest("err")',context);assert.match(captured.html,/Capturado por error/);
+ const active=vm.runInContext('pantryRows()',context);assert.match(active,/Eliminar producto/);assert(!active.includes('Leche retirada'));
+ context.ctl.pantryFilter='Eliminados';const archived=vm.runInContext('pantryRows()',context);assert.match(archived,/Restaurar producto/);assert.match(archived,/Leche retirada/);assert(!archived.includes('Actualizar existencias'));
+ vm.runInContext('pantryArchiveForm("active")',context);assert.match(captured.html,/conservará su historial/);
+ console.log('PASS correction UI: hide cancelled/removed from active rows, cancel with reason, display history and restore archived pantry item');
+}
