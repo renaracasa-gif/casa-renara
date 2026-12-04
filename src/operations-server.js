@@ -56,6 +56,9 @@ function opsAssetView(s,a,admin){const scope=opsAssetScope(a),resident=scope==='
 const opsIsPharmacy=x=>x.category===opsCategories[2];
 const opsVisiblePharmacy=(s,p,admin)=>admin||!p.archived&&(p.scope!=='Residente'||opsResidents(s).some(r=>r.name===p.resident));
 const opsScheduleIntervals=[4,6,8,12,24,48];
+// PRN is an explicit documented regimen, not a scheduled administration.
+const opsIsPRN=r=>r?.administrationMode==='PRN';
+const opsInventoryRule=r=>opsIsPRN(r)?null:r?.inventorySchedule;
 function opsScheduleAt(d,t){
  const day=opsDate(d);requireValue(/^([01]\d|2[0-3]):[0-5]\d$/.test(t||''),'Indica la hora de la primera toma.');
  return day+'T'+t;
@@ -64,7 +67,7 @@ const opsStockAt=t=>t.length===10?t+'T00:00':t;
 const opsLotOrder=(a,b)=>(a.expiry||'9999-12-31').localeCompare(b.expiry||'9999-12-31')||a.id.localeCompare(b.id);
 const opsUsableLot=(l,at)=>!l.voided&&(!l.expiry||l.expiry>=at.slice(0,10));
 function opsScheduledCount(r,from,to){
- const rule=r?.inventorySchedule;if(!rule||r.status!=='Vigente'||to<=from)return 0;
+ const rule=opsInventoryRule(r);if(!rule||r.status!=='Vigente'||to<=from)return 0;
  const first=superTime(rule.firstAt),step=rule.intervalHours*3600000,end=r.end?superTime(r.end+'T23:59'):Infinity,start=r.start?superTime(r.start+'T00:00'):-Infinity;
  const count=t=>Math.max(0,Math.floor((Math.min(t,end)-first)/step)+1),lower=Math.max(superTime(from),start-1);
  return Math.max(0,count(superTime(to))-count(lower));
@@ -73,7 +76,7 @@ function opsNewProjection(p,at){return {at,startedAt:at,lots:Object.fromEntries(
 function opsProjectTo(p,asOf){
  const at=opsStockAt(asOf),base=p.projection||opsNewProjection(p,at);
  const next={...base,at:at<base.at?base.at:at,lots:{...base.lots},reviewLots:[...(base.reviewLots||[])]};
- let consumed=0;const rule=p.regimen?.inventorySchedule;
+ let consumed=0;const rule=opsInventoryRule(p.regimen);
  const lots=(p.lots||[]).filter(l=>!l.voided).slice().sort(opsLotOrder);
  for(const l of lots){
   let quantity=Math.max(0,Math.min(l.quantity,next.lots[l.id]??l.quantity));
@@ -90,7 +93,7 @@ function opsProjectTo(p,asOf){
 }
 // Reconcile real movements without ever fabricating an administration record.
 function opsProjectionMovement(p,lot,delta,kind,use,at,quant){
- if(!p.projection&&!p.regimen?.inventorySchedule)return null;
+ if(!p.projection&&!opsInventoryRule(p.regimen))return null;
  if(!p.projection&&p.regimen?.status!=='Vigente')return null;
  const late=!!p.projection&&at<p.projection.at,when=late?p.projection.at:at,projected=opsProjectTo(p,when),before=projected.lots[lot.id]??lot.quantity;
  const usable=(p.lots||[]).filter(l=>opsUsableLot(l,when));
@@ -101,7 +104,7 @@ function opsProjectionMovement(p,lot,delta,kind,use,at,quant){
  else if(kind.startsWith('Entrada'))after=superRound(before+delta);
  else after=Math.max(0,superRound(before+delta));
  projected.lots[lot.id]=Math.min(rawAfter,after);
- if(kind==='Salida'&&use==='Consumo de medicamento'&&opsUsableLot(lot,when)){
+ if(kind==='Salida'&&use==='Consumo de medicamento'&&!opsIsPRN(p.regimen)&&opsUsableLot(lot,when)){
   // Match a confirmed consumption against already expected use, even when a
   // different valid lot was actually used. Excess actual use decreases the estimate.
   const pending=Math.max(0,superRound(rawBefore-availableBefore));
@@ -120,8 +123,8 @@ function opsProjectionMovement(p,lot,delta,kind,use,at,quant){
 }
 function opsStock(p,asOf=superNow()){
  const dateAt=opsStockAt(asOf),day=dateAt.slice(0,10),lots=(p.lots||[]).filter(l=>!l.voided),valid=lots.filter(l=>opsUsableLot(l,dateAt)),available=superRound(valid.reduce((n,l)=>n+l.quantity,0)),expired=superRound(lots.filter(l=>l.expiry&&l.expiry<day).reduce((n,l)=>n+l.quantity,0)),expiring=lots.filter(l=>l.quantity>0&&l.expiry&&l.expiry>=day&&l.expiry<=superDateAdd(day,30)).length;
- const r=p.regimen,rule=r?.inventorySchedule,activeRegimen=!r||r.status==='Vigente'&&(!r.start||r.start<=day)&&(!r.end||r.end>=day),projection=p.projection?opsProjectTo(p,dateAt):null,review=!!projection?.reviewLots?.length,estimatedAvailable=projection&&!review&&lots.length?superRound(valid.reduce((n,l)=>n+(projection.lots[l.id]??l.quantity),0)):null,effective=estimatedAvailable??available;
- const rate=rule?superRound(rule.unitsPerDose*24/rule.intervalHours):p.dailyUse,days=!review&&rate>0&&activeRegimen?effective/rate:null;
+ const r=p.regimen,prn=opsIsPRN(r),rule=opsInventoryRule(r),activeRegimen=!r||r.status==='Vigente'&&(!r.start||r.start<=day)&&(!r.end||r.end>=day),projection=p.projection?opsProjectTo(p,dateAt):null,review=!!projection?.reviewLots?.length,estimatedAvailable=!prn&&projection&&!review&&lots.length?superRound(valid.reduce((n,l)=>n+(projection.lots[l.id]??l.quantity),0)):null,effective=estimatedAvailable??available;
+ const rate=prn?null:rule?superRound(rule.unitsPerDose*24/rule.intervalHours):p.dailyUse,days=!review&&rate>0&&activeRegimen?effective/rate:null;
  let estimatedEnd=days==null||days>3650?null:superDateAdd(day,Math.floor(days)),nextScheduled=null;
  if(rule&&r.status==='Vigente'&&(!r.end||r.end>=day)){
   const first=superTime(rule.firstAt),step=rule.intervalHours*3600000,next=first+Math.max(0,Math.floor((superTime(dateAt)-first)/step)+1)*step;
@@ -224,13 +227,15 @@ function opsApply(s,action,d,actor){
   const name=opsRequireText(d.name,'Escribe el medicamento o insumo.'),unit=opsRequireText(d.unit,'Indica unidad de inventario.',40);
   if(old&&old.lots?.length)requireValue(old.scope===scope&&old.resident===resident&&old.unit===unit,'No cambies propietario o unidad de un producto con existencias. Crea su ficha correcta.');
   requireValue(!o.pharmacy.some(p=>p!==old&&!p.archived&&p.scope===scope&&p.resident===resident&&normalized(p.name)===normalized(name)&&normalized(p.strength)===normalized(d.strength)),'Ya existe este producto en el inventario seleccionado.');
-  const values={scope,resident,category,name,strength:opsText(d.strength,100),unit,minimum:opsNumber(d.minimum??0,'Existencia mínima inválida.',{zero:true}),dailyUse:opsNumber(d.dailyUse,'Consumo diario inválido.',{optional:true}),note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
-  if(scope==='Residente'&&category==='Medicamento'){
-   const regimen={indication:opsText(d.indication,500),dose:opsText(d.dose,200),route:opsText(d.route,100),schedule:opsText(d.schedule,300),source:opsText(d.source,200),start:opsDate(d.start,true),end:opsDate(d.end,true),status:d.regimenStatus||'Por confirmar'};
+  const residentMedication=scope==='Residente'&&category==='Medicamento',administrationMode=residentMedication?(d.administrationMode??old?.regimen?.administrationMode??'Regular'):null;
+  requireValue(!residentMedication||['Regular','PRN'].includes(administrationMode),'Selecciona la modalidad de administración.');
+  const values={scope,resident,category,name,strength:opsText(d.strength,100),unit,minimum:opsNumber(d.minimum??0,'Existencia mínima inválida.',{zero:true}),dailyUse:administrationMode==='PRN'?null:opsNumber(d.dailyUse,'Consumo diario inválido.',{optional:true}),note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
+  if(residentMedication){
+   const regimen={administrationMode,indication:opsText(d.indication,500),dose:opsText(d.dose,200),route:opsText(d.route,100),schedule:opsText(d.schedule,300),source:opsText(d.source,200),start:opsDate(d.start,true),end:opsDate(d.end,true),status:d.regimenStatus||'Por confirmar'};
    requireValue(['Vigente','Suspendido','Por confirmar','Finalizado'].includes(regimen.status),'Revisa estado del tratamiento.');
    if(regimen.start&&regimen.end)requireValue(regimen.end>=regimen.start,'Fechas de tratamiento inválidas.');
    const frequency=d.frequencyHours===undefined?old?.regimen?.inventorySchedule?.intervalHours:d.frequencyHours;
-   if(frequency!==undefined&&frequency!==null&&frequency!==''){
+   if(administrationMode!=='PRN'&&frequency!==undefined&&frequency!==null&&frequency!==''){
     const intervalHours=Number(frequency);requireValue(opsScheduleIntervals.includes(intervalHours),'Selecciona una frecuencia programada válida.');
     const unitsPerDose=opsNumber(d.unitsPerDose??old?.regimen?.inventorySchedule?.unitsPerDose,'Indica la cantidad de unidades por toma.');requireValue(unitsPerDose>0,'La cantidad por toma debe ser mayor que cero.');
     const firstAt=d.firstDoseDate!==undefined||d.firstDoseTime!==undefined?opsScheduleAt(d.firstDoseDate,d.firstDoseTime):old?.regimen?.inventorySchedule?.firstAt;
@@ -241,14 +246,23 @@ function opsApply(s,action,d,actor){
     values.dailyUse=superRound(unitsPerDose*24/intervalHours);
    }
 
-   if(regimen.status==='Vigente')requireValue(regimen.dose&&regimen.schedule&&regimen.source&&regimen.indication,'Para marcar vigente indica dosis, horario, motivo y fuente de la indicación clínica.');
+   if(regimen.status==='Vigente'){
+    if(administrationMode==='PRN')requireValue(regimen.dose&&regimen.route&&regimen.source&&regimen.indication,'Para marcar PRN vigente documenta la dosis por toma, vía, motivo y fuente de la indicación clínica; no se requiere horario.');
+    else requireValue(regimen.dose&&regimen.schedule&&regimen.source&&regimen.indication,'Para marcar vigente indica dosis, horario, motivo y fuente de la indicación clínica.');
+   }
    if(regimen.status!=='Vigente')values.dailyUse=null;
    values.regimen=regimen;
   }else values.regimen=null;
   // A change of plan takes effect for projections from the moment it is saved;
   // previously expected consumption is retained until the stock is counted.
   if(old?.projection){values.projection=opsProjectTo(old,superNow());if(JSON.stringify(old.regimen?.inventorySchedule)!==JSON.stringify(values.regimen?.inventorySchedule)||old.regimen?.status!==values.regimen?.status||old.regimen?.start!==values.regimen?.start||old.regimen?.end!==values.regimen?.end)values.projection.credit=0;}
-  else if(values.regimen?.status==='Vigente'&&values.regimen.inventorySchedule&&old?.lots?.length)values.projection=opsNewProjection(old,superNow());
+  else if(values.regimen?.status==='Vigente'&&opsInventoryRule(values.regimen)&&old?.lots?.length)values.projection=opsNewProjection(old,superNow());
+  // Switching to PRN stops future projections; any previously estimated difference
+  // must be reconciled by a real physical count, never by inventing consumption.
+  if(opsIsPRN(values.regimen)&&values.projection&&!opsIsPRN(old?.regimen)){
+   const pending=(old.lots||[]).filter(l=>!l.voided&&Math.abs(l.quantity-(values.projection.lots[l.id]??l.quantity))>0.000001).map(l=>l.id);
+   values.projection.reviewLots=[...new Set([...(values.projection.reviewLots||[]),...pending])];values.projection.credit=0;
+  }
   if(old){old.history??=[];old.history.push({before:{...old,history:undefined,lots:undefined},at:stamp.createdAt,by:actor.email});Object.assign(old,values);result=old.id}
   else o.pharmacy.push({id,...values,lots:[],...stamp});
  }else if(action==='stock'){

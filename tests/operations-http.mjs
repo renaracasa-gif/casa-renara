@@ -112,6 +112,13 @@ const lotId=JSON.parse(row.body).operations.pharmacy.find(x=>x.id===med.id).lots
 assert.equal((await opSave('care@example.test','stock',{...stock,kind:'Salida',quantity:1,lotId})).status,200);
 assert.equal((await opSave('care@example.test','stock',{...stock,kind:'Conteo físico',quantity:2,lotId})).status,200);
 assert.equal((await opSave('manager@example.test','stock',stock)).status,200);
+// A pharmacy-role user can document PRN without any fixed hours or daily use.
+const prnData={scope:'Residente',resident:'Residente de prueba',category:'Medicamento',name:'PRN ficticio',unit:'piezas',minimum:1,administrationMode:'PRN',regimenStatus:'Vigente',dose:'Dosis documentada',route:'Vía documentada',indication:'Síntoma documentado',source:'Indicación profesional',dailyUse:0};
+const prnRes=await opSave('care@example.test','pharmacySave',prnData);assert.equal(prnRes.status,200);const prnId=(await prnRes.json()).id;
+assert.equal((await opSave('care@example.test','stock',{id:prnId,kind:'Entrada sin compra',quantity:6,at:'2026-11-22T08:00',reason:'Existencia registrada'})).status,200);
+const prnLot=JSON.parse(row.body).operations.pharmacy.find(x=>x.id===prnId).lots[0].id;
+const prnUse=await opSave('care@example.test','stock',{id:prnId,lotId:prnLot,kind:'Salida',use:'Consumo de medicamento',quantity:1,at:'2026-11-22T09:00',reason:'Consumo verificado'});assert.equal(prnUse.status,200);
+const prnState=(await prnUse.json()).state.pharmacy.find(x=>x.id===prnId);assert.equal(prnState.regimen.administrationMode,'PRN');assert.equal(prnState.stock.available,5);assert.equal(prnState.stock.estimatedEnd,null);assert.equal(prnState.stock.nextScheduled,null);assert.equal(prnState.stock.dailyUse,null);
 const belong={scope:'Residente',resident:'Residente de prueba',name:'Cepillo dental',category:'Higiene personal',condition:'Bueno',location:'Cajón',quantity:1,unit:'Piezas'};
 const b=await opSave('care@example.test','assetSave',belong);assert.equal(b.status,200);const bid=(await b.json()).id;
 assert.equal((await opSave('manager@example.test','assetSave',{...belong,id:bid,quantity:0,condition:'Agotado',reason:'Conteo real'})).status,200);
