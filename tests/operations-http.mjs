@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {readFileSync} from 'node:fs';
 import worker from '../dist/server/index.js';
 let row={rev:0,body:JSON.stringify({records:[{id:'secret-payment',amount:999}],residents:[],staff:[],shifts:[],charges:[],cut:null,seq:1,operations:{access:[{email:'manager@example.test',role:'Encargada',active:true},{email:'care@example.test',role:'Personal de farmacia',active:true}],requests:[],menus:[],pharmacy:[],stockEvents:[],audit:[]}})};
 const DB={prepare(sql){let args=[];return{bind(...a){args=a;return this},async first(){return row},async run(){if(sql.startsWith('UPDATE')){if(row.rev!==args[1])return {meta:{changes:0}};row={rev:row.rev+1,body:args[0]};return {meta:{changes:1}}}return {meta:{changes:0}}}}}};
@@ -317,4 +319,66 @@ console.log('PASS inventory stationery, evidence creation and edits, protected s
  assert.equal((await opSave(member,'teamActivityArchive',{id})).status,200);assert.equal((await call(owner,url)).status,404);assert.equal((await call(member,url)).status,404);assert.equal((await upload(member,{...payload,id})).status,400);
  assert.equal(JSON.stringify(JSON.parse(row.body).records),finance);
  console.log('PASS shared activity objectives and private evidence, author/assignee/admin editing, backwards compatibility, retry and storage rollback, archived privacy, no finance changes');
+}
+
+// Physical pantry counts are independent of financial purchases and estimates.
+{
+ const manager='manager@example.test',care='care@example.test',member='pantry-colaborador@example.test',owner='owner@example.test';
+ const fixture=JSON.parse(row.body);fixture.operations.access.push({email:member,role:'Colaborador',active:true,name:'Colaborador de prueba'});
+ const food={id:'pantry-catalog-food-test',name:'Arroz de prueba',category:'Alimentos y supermercado',unit:'kg',price:987123};
+ const wrong={id:'pantry-catalog-cleaning-test',name:'Limpieza de prueba',category:'Limpieza',unit:'L'};
+ fixture.superProducts=[...(fixture.superProducts||[]),food,wrong];
+ row.body=JSON.stringify(fixture);
+ const safeBefore=JSON.stringify({records:fixture.records,superProducts:fixture.superProducts,superPurchases:fixture.superPurchases,superDepletions:fixture.superDepletions,shoppingLists:fixture.shoppingLists});
+ const save=(email,action,data,requestId=crypto.randomUUID())=>call(email,'/api/ops/save','POST',{rev:row.rev,action,data:{...data,requestId}});
+ const view=async email=>(await (await call(email,'/api/ops/state')).json()).state;
+ const now=new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date()).replace(' ','T');
+ const fields={productId:food.id,quantity:5.5,minimum:2,at:now,note:'Conteo inicial'};
+ assert.equal((await view(manager)).pantry.length,0);
+ for(const email of [care,member]){
+  assert.equal((await save(email,'pantrySave',fields)).status,400);
+  assert.deepEqual((await view(email)).pantry,[]);
+ }
+ for(const bad of [{...fields,quantity:-1},{...fields,minimum:-1},{...fields,quantity:''},{...fields,at:'2099-01-01T00:00'},{...fields,productId:wrong.id},{name:food.name,unit:'L',quantity:2,minimum:1,at:now},{name:'Huevos prueba',unit:'pza',quantity:2.5,minimum:1,at:now}])assert.equal((await save(manager,'pantrySave',bad)).status,400);
+ const initial=await save(manager,'pantrySave',fields,'pantry-count-first');assert.equal(initial.status,200,await initial.clone().text());const result=await initial.json(),id=result.id,p=result.state.pantry[0];
+ assert.equal(p.name,food.name);assert.equal(p.unit,'kg');assert.equal(p.quantity,5.5);assert.equal(p.minimum,2);assert.equal(p.status,'Disponible');assert.equal(p.productId,food.id);assert(!JSON.stringify(result.state).includes('987123'));
+ assert.equal((await save(manager,'pantrySave',fields,'pantry-count-first')).status,200);assert.equal((await view(manager)).pantry.length,1);
+ assert.equal((await save(owner,'pantrySave',fields)).status,400);
+ assert.equal((await save(manager,'pantrySave',{name:food.name,unit:'kg',quantity:4,minimum:1,at:now})).status,400);
+ assert.equal((await save(manager,'pantrySave',{id,unit:'L',quantity:1,minimum:1,at:now})).status,400);
+ assert.equal((await save(manager,'pantrySave',{id,quantity:1,minimum:2,at:'2020-01-01T12:00'})).status,400);
+ const custom=await save(manager,'pantrySave',{name:'Huevos pantry prueba',unit:'pza',quantity:12,minimum:4,at:now});assert.equal(custom.status,200);const customId=(await custom.json()).id;
+ assert.equal((await save(manager,'pantryNotify',{id:customId,quantity:''})).status,400);
+ const prevent=await save(manager,'pantryNotify',{id:customId,quantity:24,note:'Para siguiente menú'});assert.equal(prevent.status,200);const prev=await prevent.json();assert.equal(prev.state.requests.find(x=>x.id===prev.id).type,'Solicitud');
+ const counted=await save(manager,'pantrySave',{id,quantity:2,minimum:2,at:now,note:'Quedan 2 kg'});assert.equal(counted.status,200);const low=(await counted.json()).state.pantry.find(x=>x.id===id);assert.equal(low.status,'Por agotarse');assert.equal(low.history[0].quantity,5.5);
+ const notify=await save(manager,'pantryNotify',{id,quantity:3,note:'Comprar esta semana'},'pantry-notify-one');assert.equal(notify.status,200);const n=await notify.json(),r=n.state.requests.find(x=>x.id===n.id);assert.equal(r.type,'Por agotarse');assert.equal(r.quantity,3);assert.equal(r.pantryId,id);assert.equal(r.productId,food.id);assert.equal(r.depletionRecorded,false);assert.match(r.note,/Conteo físico: 2 kg/);
+ assert.equal((await save(manager,'pantryNotify',{id,quantity:3},'pantry-notify-one')).status,200);assert.equal((await save(manager,'pantryNotify',{id,quantity:3})).status,400);
+ for(const email of [care,member]){
+  assert.equal((await save(email,'pantryNotify',{id,quantity:3})).status,400);
+  const state=await view(email);assert.deepEqual(state.pantry,[]);assert(!state.requests.some(x=>x.pantryId===id));
+ }
+ assert.equal((await save(owner,'decision',{id:n.id,status:'Atendida',note:'Revisado'})).status,200);
+ const zero=await save(manager,'pantrySave',{id,quantity:0,minimum:2,at:now});assert.equal(zero.status,200);assert.equal((await zero.json()).state.pantry.find(x=>x.id===id).status,'Agotado');
+ const empty=await save(manager,'pantryNotify',{id,quantity:5});assert.equal(empty.status,200);const e=await empty.json();assert.equal(e.state.requests.find(x=>x.id===e.id).type,'Agotado');assert.equal(e.state.requests.find(x=>x.id===e.id).depletionRecorded,false);
+ const s=JSON.parse(row.body);assert.equal(JSON.stringify({records:s.records,superProducts:s.superProducts,superPurchases:s.superPurchases,superDepletions:s.superDepletions,shoppingLists:s.shoppingLists}),safeBefore);
+ // An explicit approval can generate a shopping list using the existing flow.
+ assert.equal((await save(owner,'decision',{id:e.id,status:'Aprobada',note:'Comprar'})).status,200);
+ const list=await save(owner,'approvedList',{name:'Reposición despensa prueba',date:now.slice(0,10)});assert.equal(list.status,200,await list.clone().text());const listId=(await list.json()).id;
+ const final=JSON.parse(row.body);assert(final.shoppingLists.find(x=>x.id===listId).items.some(x=>x.productId===food.id&&x.quantity===5));assert.deepEqual(final.records,fixture.records);assert.deepEqual(final.superPurchases||[],fixture.superPurchases||[]);assert.deepEqual(final.superDepletions||[],fixture.superDepletions||[]);
+ assert.equal((await view(owner)).pantry.find(x=>x.id===id).quantity,0);
+ console.log('PASS pantry HTTP: physical counts, minima/status, audit, exact units, independent inventory, deduplication, permission isolation, replenishment notices and approved list without accounting or consumption mutation');
+}
+
+// Exercise the pantry UI builder, including catalog linkage and replenishment dialog.
+{
+ const ui=readFileSync(new URL('../dist/client/operations-ui.js',import.meta.url),'utf8');
+ let form,context={cur:()=>({products:[{id:'food',name:'Arroz',category:'Alimentos y supermercado',unit:'kg'},{id:'clean',name:'Jabón',category:'Limpieza',unit:'L'}],pantry:[{id:'a',name:'Arroz',unit:'kg',quantity:2,minimum:2,at:'2026-12-04T09:00',status:'Por agotarse',history:[]},{id:'b',name:'Leche',unit:'L',quantity:0,minimum:1,at:'2026-12-04T09:00',status:'Agotado',pendingNotice:{type:'Agotado',status:'Pendiente'},history:[]},{id:'c',name:'Huevo',unit:'pza',quantity:12,minimum:4,at:'2026-12-04T09:00',status:'Disponible',history:[]}]}),ctl:{pantrySearch:'',pantryFilter:'Todos'},dialog:(title,html,submit,setup)=>{form={title,html,submit,setup}},save:()=>{}};
+ vm.createContext(context);vm.runInContext(ui.slice(ui.indexOf('const E='),ui.indexOf('async function api('))+'\n'+ui.slice(ui.indexOf(' const pantryItems='),ui.indexOf(' function assetView(')),context);
+ const all=vm.runInContext('pantryView("")',context);assert.match(all,/Inventario de despensa y cocina/);assert.match(all,/Arroz/);assert.match(all,/Leche/);assert.match(all,/Huevo/);assert.match(all,/Último conteo/);assert.match(all,/Aviso existente: Agotado · Pendiente/);assert(!all.includes('data-op="pantryNotify" data-value="b"'));
+ context.ctl.pantryFilter='Por agotarse';const low=vm.runInContext('pantryRows()',context);assert.match(low,/Arroz/);assert(!low.includes('Leche'));assert(!low.includes('Huevo'));
+ vm.runInContext('pantryForm("")',context);assert.match(form.html,/Existencias físicas actuales/);assert.match(form.html,/Mínimo para avisar reposición/);assert.match(form.html,/Arroz/);assert(!form.html.includes('Jabón'));
+ const fields={productId:{value:'food'},name:{value:''},unit:{value:'pza'}};form.setup(fields);assert.equal(fields.name.value,'Arroz');assert.equal(fields.name.readOnly,true);assert.equal(fields.unit.value,'kg');assert.equal(fields.unit.disabled,true);
+ vm.runInContext('pantryForm("a")',context);assert.match(form.html,/name="quantity" type="number" value="2"/);assert(!form.html.includes('name="productId"'));
+ vm.runInContext('pantryNotify("a")',context);assert.match(form.html,/Cantidad que se necesita comprar/);assert.match(form.html,/No registra un gasto/);
+ console.log('PASS pantry UI: physical availability and minima, status filter, catalog pick, existing count edit, pending notice and replenishment controls');
 }
