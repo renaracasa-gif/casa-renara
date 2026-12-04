@@ -122,6 +122,12 @@ const loginScript=loginHtml.match(/<script nonce="[^"]+">([\s\S]+?)<\/script>/)[
 for(const type of ['invite','recovery']){
  let cleared=false;vm.runInNewContext(loginScript,{location:{hash:'#type='+type+'&access_token=fictional',pathname:'/login',search:'',replace(){assert.fail('token forwarded')}},history:{replaceState(...a){assert.equal(a[2],'/login');cleared=true}}});assert(cleared);
 }
+// The login page resumes an existing session without exposing a credential.
+for(const status of [204,401,503]){
+ let destination=null,probes=0;
+ await vm.runInNewContext(loginScript,{location:{hash:'',pathname:'/login',search:'',replace(path){destination=path}},history:{},fetch:async(path,opts)=>{assert.equal(path,'/auth/session');assert.equal(opts.credentials,'same-origin');probes++;return {status}}});
+ assert.equal(probes,1);assert.equal(destination,status===204?'/':null);
+}
 const beforeRecovery=allRequests.length;
 for(const token of [null,'token-owner','token-care','invite-test-token']){
  const f=new URLSearchParams({recovery_token:'recovery-test-token',password:'placeholder-new-password',confirm:'placeholder-new-password'});
@@ -133,24 +139,56 @@ assert.equal(updatedPassword,null);assert.equal(invitedPassword,null);
 assert.deepEqual(JSON.parse(row.body),original);
 // Session renewal never persists passwords; it preserves authorization and handles
 // a temporary Auth failure without destroying an otherwise recoverable session.
-assert.match(login.headers.get('set-cookie'),/__Host-renara_refresh=refresh-owner; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=86400/);
+assert.match(login.headers.get('set-cookie'),/__Host-renara_refresh_v2=refresh-owner; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000/);
 assert(localLogout);
-const refreshHeader=t=>({cookie:'__Host-renara_refresh='+t});
+const refreshHeader=t=>({cookie:'__Host-renara_refresh_v2='+t});
+const legacyHeader=t=>({cookie:'__Host-renara_refresh='+t});
 const beforeRefresh=refreshCalls;
 const validAccess=await call('/api/state','token-owner');assert.equal(validAccess.status,200);assert.equal(refreshCalls,beforeRefresh);
 const renew=await call('/api/state',null,refreshHeader('refresh-owner'));
 assert.equal(renew.status,200);assert.deepEqual((await renew.json()).state.records,original.records);
 assert.match(renew.headers.get('set-cookie'),/__Host-renara_session=token-owner/);
-assert.match(renew.headers.get('set-cookie'),/__Host-renara_refresh=rotated-owner/);
+assert.match(renew.headers.get('set-cookie'),/__Host-renara_refresh_v2=rotated-owner; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000/);
 const restricted=await call('/api/state',null,refreshHeader('refresh-care'));assert.equal(restricted.status,403);assert.match(restricted.headers.get('set-cookie'),/rotated-care/);
-const expired=await call('/api/state',null,refreshHeader('expired'));assert.equal(expired.status,401);assert.match(expired.headers.get('set-cookie'),/__Host-renara_refresh=;[^,]*Max-Age=0/);
+const expired=await call('/api/state',null,refreshHeader('expired'));assert.equal(expired.status,401);assert.match(expired.headers.get('set-cookie'),/__Host-renara_refresh_v2=;[^,]*Max-Age=0/);
 const downtime=await call('/api/state',null,refreshHeader('temporary-unavailable'));assert.equal(downtime.status,503);assert(!downtime.headers.has('set-cookie'));
 const beforeCrossOrigin=refreshCalls;
 assert.equal((await call('/api/save',null,{...refreshHeader('refresh-owner'),origin:'https://third-party.test'},'POST','{}')).status,403);
 assert.equal(refreshCalls,beforeCrossOrigin);
-const logoutRenewed=await call('/auth/logout',null,{...refreshHeader('refresh-owner'),...originHeaders},'POST');assert.equal(logoutRenewed.status,303);assert.match(logoutRenewed.headers.get('set-cookie'),/__Host-renara_refresh=;[^,]*Max-Age=0/);
+const logoutRenewed=await call('/auth/logout',null,{...refreshHeader('refresh-owner'),...originHeaders},'POST');assert.equal(logoutRenewed.status,303);assert.match(logoutRenewed.headers.get('set-cookie'),/__Host-renara_refresh_v2=;[^,]*Max-Age=0/);assert.match(logoutRenewed.headers.get('set-cookie'),/__Host-renara_refresh=;[^,]*Max-Age=0/);
 assert.deepEqual(JSON.parse(row.body),original);
-// Historical receipts tested with fictional residents, including a missing migrated original.
+// A browser can be closed for months without expiring its renewal cookie.
+// Simulate the browser jar using Max-Age, not the server's clock.
+let now=0;const jar=new Map();
+const remember=response=>{for(const value of response.headers.getSetCookie()){const m=/^([^=]+)=([^;]*);.*Max-Age=(\d+)$/.exec(value);assert(m);const [,name,token,ttl]=m;if(+ttl===0)jar.delete(name);else jar.set(name,{token,expires:now+Number(ttl)});}};
+const browserCookies=()=>({cookie:[...jar].filter(([,x])=>x.expires>now).map(([name,x])=>name+'='+x.token).join('; ')});
+remember(login);
+assert.equal(jar.get('__Host-renara_session').expires,3600);
+assert.equal(jar.get('__Host-renara_refresh_v2').expires,400*86400);
+for(const days of [30,365,365]){
+ now+=days*86400;
+ assert(!browserCookies().cookie.includes('__Host-renara_session='));
+ const reopened=await call('/auth/session',null,browserCookies());
+ assert.equal(reopened.status,204);assert.equal(await reopened.text(),'');remember(reopened);
+ assert.equal(jar.get('__Host-renara_refresh_v2').expires,now+400*86400);
+ assert.equal((await call('/api/state',null,browserCookies())).status,200);
+}
+const closed=await call('/auth/logout',null,{...browserCookies(),...originHeaders},'POST');remember(closed);
+assert.equal(jar.size,0);assert.equal((await call('/auth/session',null,browserCookies())).status,401);assert.equal((await call('/api/state',null,browserCookies())).status,401);
+// Existing devices migrate without waiting for access expiration or requiring credentials.
+const legacyUpgrade=await call('/api/state',null,{cookie:'__Host-renara_session=token-owner; __Host-renara_refresh=refresh-owner'});
+assert.equal(legacyUpgrade.status,200);assert.match(legacyUpgrade.headers.get('set-cookie'),/__Host-renara_refresh_v2=rotated-owner;[^,]*Max-Age=34560000/);assert.match(legacyUpgrade.headers.get('set-cookie'),/__Host-renara_refresh=;[^,]*Max-Age=0/);
+const legacyReopen=await call('/auth/session',null,legacyHeader('refresh-care'));assert.equal(legacyReopen.status,204);assert.match(legacyReopen.headers.get('set-cookie'),/__Host-renara_refresh_v2=rotated-care/);
+const legacyLogout=await call('/auth/logout',null,{...legacyHeader('refresh-owner'),...originHeaders},'POST');assert.equal(legacyLogout.status,303);assert.match(legacyLogout.headers.get('set-cookie'),/__Host-renara_refresh=;[^,]*Max-Age=0/);
+const temporary=await call('/auth/session',null,legacyHeader('temporary-unavailable'));assert.equal(temporary.status,503);assert(!temporary.headers.has('set-cookie'));
+assert.equal((await call('/auth/session',null)).status,401);
+const loginResume=await (await call('/login?next=%2Frestaurar-adjuntos')).text();assert.match(loginResume,/fetch\("\/auth\/session"/);assert.match(loginResume,/location.replace\("\/restaurar-adjuntos"\)/);
+const failedLogin=await (await call('/login?error=1')).text();assert(!failedLogin.includes('fetch("/auth/session"'));
+const inactive=JSON.parse(row.body);inactive.operations.access[0].active=false;const originalBody=row.body;row.body=JSON.stringify(inactive);
+assert.equal((await call('/api/ops/state',null,refreshHeader('refresh-care'))).status,403);row.body=originalBody;
+assert.deepEqual(JSON.parse(row.body),original);
+console.log('PASS persistent sessions: 400-day sliding refresh, 24-hour cookie migration, return from external app, manual local logout, temporary outages and revoked staff access');
+ // Historical receipts tested with fictional residents, including a missing migrated original.
 const receiptBefore={...row};
 const dummy=JSON.parse(row.body),fictional={id:'receipt-test-1',kind:'Cobro',folio:'REN-9999',person:'Residente de prueba',payer:'Familiar de prueba',category:'Mensualidad',date:'2026-12-01',period:'2026-12',amount:10500,account:'Banco',coverageStart:'2026-11-28',coverageEnd:'2026-12-27',concepts:[{category:'Mensualidad',amount:10500}],ref:'PRUEBA'};
 dummy.records.push(fictional,{...fictional,id:'cancelled',folio:'REN-9998',receiptStatus:'Cancelado'},{...fictional,id:'without-folio',folio:''},{...fictional,id:'voided',voided:true});
