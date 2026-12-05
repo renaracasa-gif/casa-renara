@@ -37,7 +37,7 @@ function foodPlan(s,d,asOf=superNow()){
   const link=opsPantryLink(s,p),r=touch(link?.name||p.name,p.unit,superCategories[0],link?.id||'');r.pantry=p;r.relevant=true;
   // Count differences + actual intervening purchases; never infer after an unrecorded positive adjustment.
   const prev=(p.history||[]).filter(h=>h.at<p.at&&superDays(h.at,p.at)>=1).sort((a,b)=>b.at.localeCompare(a.at))[0];
-  if(prev){const incoming=r.productId?purchases.filter(x=>x.productId===r.productId&&x.at>prev.at&&x.at<=p.at).reduce((n,x)=>n+x.quantity,0):0,used=prev.quantity+incoming-p.quantity;if(used>0)r.rate=used/superDays(prev.at,p.at)}
+  if(prev&&(!p.lastReceiptAt||p.lastReceiptAt!==p.updatedAt)){const incoming=r.productId?purchases.filter(x=>x.productId===r.productId&&x.at>prev.at&&x.at<=p.at).reduce((n,x)=>n+x.quantity,0):0,used=prev.quantity+incoming-p.quantity;if(used>0)r.rate=used/superDays(prev.at,p.at)}
  }
  for(const req of (o.requests||[]).filter(r=>opsRequestOpen(r)&&!r.listId&&!opsIsPharmacy(r)&&['Solicitud','Por agotarse','Agotado'].includes(r.type))){
   const u=superUnit(req.unit),same=catalog.find(p=>normalized(p.name)===normalized(req.product));const p=catalog.find(p=>p.id===req.productId)||(same?.unit===u?.[0]?same:null);if(!u){warnings.push('Revisar unidad de solicitud: '+req.product+' ('+req.unit+').');continue}

@@ -152,7 +152,7 @@ function opsPantryLink(s,p){
 const opsPantryStatus=p=>p.quantity===0?'Agotado':p.quantity<=p.minimum?'Por agotarse':'Disponible';
 const opsRequestOpen=r=>['Pendiente','Pospuesta','Aprobada'].includes(r.status);
 function opsCanCancelRequest(r,actor){
- if(!r||r.status==='Cancelada'||r.listId||r.depletionId||opsIsPharmacy(r)||!['Solicitud','Por agotarse','Agotado'].includes(r.type))return false;
+ if(!r||r.status==='Cancelada'||r.pantryReceipt||r.listId||r.depletionId||opsIsPharmacy(r)||!['Solicitud','Por agotarse','Agotado'].includes(r.type))return false;
  return actor.role==='Administración'||actor.role==='Encargada'&&opsRequestOpen(r)&&!!actor.email&&opsEmail(r.createdBy?.email||r.createdBy)===opsEmail(actor.email);
 }
 function opsPantryDuplicate(s,items,p){
@@ -165,6 +165,34 @@ function opsPantryPending(s,p){
  const link=opsPantryLink(s,p);
  return (s.operations?.requests||[]).find(r=>r.category==='Alimentos'&&['Solicitud','Por agotarse','Agotado'].includes(r.type)&&opsRequestOpen(r)&&(r.pantryId===p.id||link&&r.productId===link.id||(!r.productId&&r.unit===p.unit&&normalized(r.product)===normalized(link?.name||p.name))));
 }
+// A decision is not a receipt. The administrator supplies the actual received
+// quantity or the confirmed physical total, never the requested quantity by default.
+function opsReceiptEligible(r){return !!r&&!r.pharmacyId&&!opsIsPharmacy(r)&&['Solicitud','Por agotarse','Agotado'].includes(r.type)}
+function opsReceivePantry(s,r,d,actor,stamp){
+ requireValue(actor.role==='Administración'&&opsReceiptEligible(r),'Solo Administración puede actualizar despensa desde una solicitud de productos.');
+ requireValue(!r.pantryReceipt,'Esta solicitud ya actualizó la despensa. Corrige el conteo físico en Inventario si es necesario.');
+ requireValue(d&&['entrada','total'].includes(d.mode),'Selecciona entrada recibida o existencia total.');
+ const o=opsData(s),items=o.pantry||[],existing=d.pantryId?items.find(p=>p.id===d.pantryId):null;
+ requireValue(!d.pantryId||existing&&!existing.archived,'Selecciona una ficha activa de despensa.');
+ requireValue(!r.pantryId||existing?.id===r.pantryId,'Usa la ficha de despensa vinculada a la solicitud.');
+ const name=existing?.name||opsRequireText(d.name||r.product,'Indica el producto de despensa.',150),unit=existing?.unit||d.unit;
+ requireValue(opsPantryUnits.includes(unit),'Selecciona kg, L o piezas. No conviertas unidades sin conocer la equivalencia.');
+ requireValue(!existing||!d.unit||d.unit===unit,'La cantidad debe estar en la unidad de la ficha.');
+ const link=opsPantryLink(s,{name,unit,productId:existing?.productId||''});
+ const other=(s.superProducts||[]).find(p=>normalized(p.name)===normalized(name));
+ requireValue(existing||!other||other.unit===unit,'El catálogo utiliza otra unidad. Distingue la presentación en el nombre o selecciona la ficha física correcta.');
+ requireValue(existing||!opsPantryDuplicate(s,items,{id:'',name,unit,productId:link?.id||''}),'Ya existe una ficha de este producto. Selecciónala para actualizar el saldo sin duplicarlo.');
+ const quantity=opsNumber(d.quantity,'Indica la cantidad real; la entrada debe ser positiva.',{zero:d.mode==='total'});
+ requireValue(unit!=='pza'||Number.isInteger(quantity),'Para piezas, indica un número entero.');
+ const before=existing?.quantity??null,after=d.mode==='total'?quantity:superRound((before??0)+quantity);
+ requireValue(after<=1e7,'Revisa el total de existencias.');
+ const at=superNow(),note=opsText((d.mode==='entrada'?'Entrada recibida de solicitud: ':'Existencia física confirmada desde solicitud: ')+r.product+' · '+quantity+' '+unit+(before===null&&d.mode==='entrada'?' · Sin saldo anterior registrado, verificar remanente.':'')+(d.note?' · '+opsText(d.note,300):''),500),id=existing?.id||crypto.randomUUID();
+ const values={quantity:after,at,note,updatedAt:stamp.createdAt,updatedBy:actor.email,lastReceiptAt:stamp.createdAt};
+ if(existing){(existing.history??=[]).push({quantity:existing.quantity,minimum:existing.minimum,at:existing.at,note:existing.note,by:existing.updatedBy,recordedAt:existing.updatedAt});Object.assign(existing,values)}
+ else (o.pantry??=[]).push({id,name,unit,productId:link?.id||'',minimum:0,history:[],...stamp,...values});
+ r.pantryId=id;r.pantryReceipt={pantryId:id,mode:d.mode,quantity,unit,before,after,at:stamp.createdAt,actor,note};
+ return id;
+}
 function opsPantryView(s,p,actor){
  const link=opsPantryLink(s,p),pending=p.archived?null:opsPantryPending(s,p);
  return {id:p.id,productId:link?.id||'',name:link?.name||p.name,unit:p.unit,quantity:p.quantity,minimum:p.minimum,at:p.at,note:p.note,updatedBy:p.updatedBy,updatedAt:p.updatedAt,status:p.archived?'Eliminado':opsPantryStatus(p),archived:!!p.archived,archivedAt:p.archivedAt||'',archivedBy:p.archivedBy||'',archiveReason:p.archiveReason||'',archiveHistory:(p.archiveHistory||[]).map(h=>({kind:h.kind,reason:h.reason,at:h.at,by:h.by})),hasLinkedNotice:opsPantryLinkedPending(s,p),pendingNotice:pending?{id:pending.id,status:pending.status,type:pending.type,canCancel:opsCanCancelRequest(pending,actor)}:null,history:(p.history||[]).map(h=>({quantity:h.quantity,minimum:h.minimum,at:h.at,note:h.note,by:h.by,recordedAt:h.recordedAt}))};
@@ -174,7 +202,7 @@ function opsView(s,role,actor={role},week,indicatorMonth){
  const team=teamView(s,actor,week,indicatorMonth);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],assets:[],assetResidents:[],stockEvents:[],pantry:[]};
  const visiblePharmacy=(o.pharmacy||[]).filter(p=>opsVisiblePharmacy(s,p,admin));
  const requests=(o.requests||[]).filter(r=>(full||opsIsPharmacy(r))&&(admin||!r.pharmacyId||visiblePharmacy.some(p=>p.id===r.pharmacyId))).map(r=>{
-  const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,pantryId:r.pantryId,quantity:r.quantity,unit:r.unit,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,addedToList:!!r.listId,depletionRecorded:!!r.depletionId,canCancel:opsCanCancelRequest(r,actor),cancelReason:r.cancelReason,cancelledAt:r.cancelledAt,cancelledBy:r.cancelledBy};
+  const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,pantryId:r.pantryId,quantity:r.quantity,unit:r.unit,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,pantryReceipt:r.pantryReceipt?{pantryId:r.pantryReceipt.pantryId,mode:r.pantryReceipt.mode,quantity:r.pantryReceipt.quantity,unit:r.pantryReceipt.unit,before:r.pantryReceipt.before,after:r.pantryReceipt.after,at:r.pantryReceipt.at}:null,addedToList:!!r.listId,depletionRecorded:!!r.depletionId,canCancel:opsCanCancelRequest(r,actor),cancelReason:r.cancelReason,cancelledAt:r.cancelledAt,cancelledBy:r.cancelledBy};
   if(admin&&r.type==='Desperdicio'&&r.productId&&r.quantity!=null){const p=(s.superProducts||[]).find(p=>p.id===r.productId),st=p&&superStats(s,p);if(st?.price!=null&&p.unit===r.unit)v.estimatedCost=centsRound(st.price*r.quantity)}return v;
  });
  return {role,team,requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p,actor)):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
@@ -268,11 +296,17 @@ function opsApply(s,action,d,actor){
    }
   }
   o.requests.push(r);
+ }else if(action==='pantryReceipt'){
+  requireValue(admin,'Solo administración puede actualizar despensa desde una solicitud.');
+  const r=find(o.requests,d.id);requireValue(r.status==='Atendida','Primero marca la solicitud como atendida.');
+  opsReceivePantry(s,r,d.receipt,actor,stamp);result=r.id;
  }else if(action==='decision'){
   requireValue(admin,'Solo administración autoriza solicitudes.');const r=find(o.requests,d.id);
   requireValue(r.status!=='Cancelada','Este aviso fue eliminado. Crea una solicitud nueva si corresponde.');
   requireValue(['Aprobada','Rechazada','Pospuesta','Atendida'].includes(d.status),'Elige una decisión.');
   requireValue(!r.listId||d.status==='Atendida','La solicitud ya se incorporó a una lista.');
+  requireValue(!r.pantryReceipt||d.status==='Atendida','La solicitud ya actualizó la despensa. Corrige las existencias desde Inventario.');
+  if(d.receipt){requireValue(d.status==='Atendida','Registra la recepción solo al atender la solicitud.');opsReceivePantry(s,r,d.receipt,actor,stamp);}
   r.status=d.status;r.decision=opsText(d.note);r.decidedAt=stamp.createdAt;r.decidedBy=actor.email;result=r.id;
  }else if(action==='approvedList'){
   requireValue(admin,'Solo administración crea las listas de compras.');
