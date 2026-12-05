@@ -13,3 +13,5 @@
 .ops .ops-asset-photo-grid figure{margin:0;min-width:0}
 .ops .ops-asset-photo-grid img{width:100%;height:120px;object-fit:contain;background:#f7f7f1;border:1px solid #dce1d6;border-radius:8px;display:block}
 .ops .ops-asset-photo-grid figcaption{font-size:.84rem;overflow-wrap:anywhere}
+
+.ops .food-check{width:22px;height:22px;accent-color:#31563f}.ops [data-food-qty]{min-width:88px}.ops [data-food-dest]{min-width:105px}.ops [data-food-meal]{font-size:16px}.ops details summary{cursor:pointer;margin:8px 0;font-weight:600}

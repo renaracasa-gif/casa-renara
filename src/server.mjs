@@ -182,6 +182,10 @@ export default {async fetch(req,env){
  const role=opsRole(s,req,env);
  if(!role)return path.startsWith('/api/')?json({error:'No tienes permiso para acceder a Casa Renara.'},403):new Response('Acceso restringido. Contacta a administración para que habilite tu cuenta.',{status:403,headers:{'cache-control':'no-store'}});
  if(path==='/'||path==='/index.html'||path==='/operaciones')return new Response(role==='Administración'&&path!=='/operaciones'?HTML:OPS_HTML,{headers:{'content-type':'text/html;charset=utf-8','cache-control':'no-store'}});
+ if(path==='/api/ops/food-plan'&&req.method==='GET'){
+  if(!['Administración','Encargada'].includes(role))return json({error:'Acceso restringido a cocina.'},403);
+  return json({plan:foodPlan(s,Object.fromEntries(u.searchParams)),rev:row.rev});
+ }
  if(path==='/api/ops/state'&&req.method==='GET')return json({state:opsView(s,role,opsActor(req,role),u.searchParams.get('week'),u.searchParams.get('indicatorMonth')),rev:row.rev});
  if(path==='/api/ops/save'&&req.method==='POST'){
   const week=teamWeek(u.searchParams.get('week')),indicatorMonth=u.searchParams.get('indicatorMonth');if(indicatorMonth)teamIndicatorMonth(indicatorMonth);const {action,data,rev}=await req.json();if(rev!==row.rev)return json({error:'Los datos cambiaron. Actualiza y vuelve a intentar.'},409);

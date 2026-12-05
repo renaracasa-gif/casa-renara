@@ -287,6 +287,10 @@ function opsApply(s,action,d,actor){
   }
   result=superAction(s,'superListSave',{requestId:'ops-'+requestId,name:opsRequireText(d.name,'Indica nombre de la lista.'),planned,items,template:false,note:'Solicitudes aprobadas en Operaciones; no son pagos.'},actor.email);
   for(const r of eligible)r.listId=result;
+ }else if(action==='foodMenuSave'){
+  requireValue(full,'Acceso restringido a cocina.');result=foodSaveMenu(s,d,actor,stamp);
+ }else if(action==='foodListSave'){
+  requireValue(admin,'Solo Administración puede crear las listas de compra.');result=foodSaveLists(s,d,actor,requestId);
  }else if(action==='menu'){
   requireValue(full,'Acceso restringido.');const week=opsDate(d.week);requireValue(superPeriod('Semanal',week).start===week,'Elige el lunes de la semana.');
   requireValue(Array.isArray(d.days)&&d.days.length===7,'Completa los siete días.');

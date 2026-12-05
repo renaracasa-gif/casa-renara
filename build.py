@@ -27,7 +27,7 @@ pre="import receiptPDFLib from './receipt-pdf-lib.js';\n"+pre
 pre+="const cash=v=>v==null?'Por precisar':new Intl.NumberFormat('es-MX',{style:'currency',currency:'MXN'}).format(v);\n"+amount_words+'\n'+receipt_code+'\n'
 pre+="const receiptLogoBytes=()=>Uint8Array.from(atob("+json.dumps(logo)+"),c=>c.charCodeAt(0));\n"
 code=(p/'src/server.mjs').read_text()
-(p/'dist/server/index.js').write_text(pre+(p/'src/shared.js').read_text()+(p/'src/planning.js').read_text()+(p/'src/integrated-shared.js').read_text()+(p/'src/roster-shared.js').read_text()+(p/'src/payroll-v3.js').read_text()+(p/'src/roster-server.js').read_text()+(p/'src/november.js').read_text()+(p/'src/integrated-server.js').read_text()+(p/'src/operations-server.js').read_text()+(p/'src/planning-server.js').read_text()+(p/'src/enhanced-server.js').read_text()+code)
+(p/'dist/server/index.js').write_text(pre+(p/'src/shared.js').read_text()+(p/'src/planning.js').read_text()+(p/'src/integrated-shared.js').read_text()+(p/'src/roster-shared.js').read_text()+(p/'src/payroll-v3.js').read_text()+(p/'src/roster-server.js').read_text()+(p/'src/november.js').read_text()+(p/'src/integrated-server.js').read_text()+(p/'src/operations-server.js').read_text()+(p/'src/food-plan.js').read_text()+(p/'src/planning-server.js').read_text()+(p/'src/enhanced-server.js').read_text()+code)
 (p/'dist/client/shared.js').write_text((p/'src/shared.js').read_text())
 
 (p/'dist/client/planning.js').write_text((p/'src/planning.js').read_text())
