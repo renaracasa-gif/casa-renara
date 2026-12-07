@@ -37,6 +37,26 @@ function pendingAttendance(s,person,period,asOf){let count=0;for(let date=period
 function overdueLoanInstallments(s,person,period){return (s.employeeLoans||[]).filter(l=>activeLoan(l)&&loanEmployeeMatches(s,person,l.person)).flatMap(l=>(l.schedule||[]).filter(i=>i.period.end<period.start&&installmentDue(s,l,i)>0).map(i=>({loanId:l.id,amount:installmentDue(s,l,i),period:i.period})))}
 function allowedFrequencies(mode){return mode==='Pago por guardia realizada'?['Por guardia realizada','Diaria','Semanal','Quincenal','Mensual']:['Diaria','Semanal','Quincenal','Mensual']}
 function payPeriod(frequency,anchor,half=1){let start=anchor,end=anchor,key;if(frequency==='Semanal'){const dow=new Date(anchor+'T12:00:00Z').getUTCDay(),d=new Date(anchor+'T12:00:00Z');d.setUTCDate(d.getUTCDate()-(dow+6)%7);start=d.toISOString().slice(0,10);end=start;for(let i=0;i<6;i++)end=tomorrow(end)}else if(frequency==='Quincenal'){const p=periodDates(anchor.slice(0,7),Number(half));start=p.start;end=p.end;key=p.key}else if(frequency==='Mensual'){start=anchor.slice(0,7)+'-01';end=periodDates(anchor.slice(0,7),2).end}return {frequency,start,end,key:key||frequency+':'+start}}
+// A weekly variable-pay worker is paid for the complete Monday–Sunday period,
+ // including shifts in the adjoining calendar month. On an automatic selection,
+ // prefer the oldest completed week with an outstanding amount in the view month
+ // rather than jumping to an empty/new week on Monday. Explicit dates bypass this.
+function defaultPayrollAnchor(s,employee,reference,asOf){
+ const e=employment(employee||{});
+ if(!employee||e.frequency!=='Semanal'||e.mode==='Sueldo fijo')return reference;
+ const month=reference.slice(0,7),first=month+'-01',last=periodDates(month,2).end;
+ const candidates=new Map();
+ for(const sh of s.shifts||[]){
+  if(!sameEmployee(s,employee.name,sh.person)||!payableAttendance(sh)||!sh.date||sh.date>asOf)continue;
+  const p=payPeriod('Semanal',sh.date);
+  if(p.end<=asOf&&p.end>=first&&p.start<=last)candidates.set(p.key,p);
+ }
+ for(const p of [...candidates.values()].sort((a,b)=>a.start.localeCompare(b.start))){
+  const q=payrollQuote(s,employee.name,p);
+  if(q.gross>q.prior||q.net>0)return p.end;
+ }
+ return reference;
+}
 function guardPayPeriod(s,person,ids){const dates=s.shifts.filter(sh=>sh.person===person&&ids.includes(sh.id)).map(sh=>sh.date).sort();if(!(dates.length&&new Set(ids).size===ids.length&&dates.length===ids.length))throw Error('Selecciona guardias válidas, sin repetir.');return {frequency:'Por guardia realizada',start:dates[0],end:dates.at(-1),key:'Guardias:'+ids.slice().sort().join(',')}}
 function nextPayPeriod(p){return payPeriod(p.frequency,tomorrow(p.end),p.frequency==='Quincenal'&&p.start.endsWith('-01')?2:1)}
 // Loan principal, cash movements and payroll coverage are separate ledgers.
