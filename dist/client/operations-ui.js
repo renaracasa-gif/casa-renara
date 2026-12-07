@@ -24,7 +24,38 @@ const textArea=(label,name,value='',required=false)=>'<label class="ops-wide">'+
 const select=(label,name,options,value='',required=true)=>'<label>'+E(label)+'<select name="'+E(name)+'" '+(required?'required':'')+'>'+options.map(o=>{let [v,t]=Array.isArray(o)?o:[o,o];return '<option value="'+E(v)+'" '+(String(v)===String(value)?'selected':'')+'>'+E(t)+'</option>'}).join('')+'</select></label>';
 const atFields=v=>dateField('Fecha real','atDate',(v||now()).slice(0,10))+textField('Hora real','atTime',(v||now()).slice(11,16),'time');
 const table=(headers,rows)=>'<div class="ops-table-wrap"><table><thead><tr>'+headers.map(h=>'<th>'+E(h)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'+(rows.length?'':'<p class="ops-muted">Sin registros todavía.</p>');
-async function api(path,opts){const res=await fetch('/api/ops/'+path,{cache:'no-store',...opts});const r=await res.json();if(!res.ok){const e=Error(r.error||'No se pudo conectar.');e.status=res.status;throw e;}return r}
+async function api(path,opts){
+ let res;try{res=await fetch('/api/ops/'+path,{cache:'no-store',...opts})}catch{const e=Error('Se interrumpió la conexión. Tus datos siguen en el formulario; vuelve a guardar cuando tengas señal.');e.network=true;throw e;}
+ let r;try{r=await res.json()}catch{const e=Error(res.status===401?'Tu sesión necesita renovarse. Conserva el formulario y vuelve a intentar.':'No se recibió una respuesta completa. Vuelve a intentar sin cerrar el formulario.');e.status=res.status;e.network=res.ok;throw e;}
+ if(!res.ok){const e=Error(r.error||'No se pudo conectar.');e.status=res.status;throw e;}return r;
+}
+// Resize camera photos locally, one at a time, to avoid large uploads and mobile memory spikes.
+// Never upload a file outside the existing server size limit.
+async function prepareEvidencePhotos(files,remaining,progress=()=>{}){
+ if(files.length>Math.min(5,remaining))throw Error('Selecciona hasta '+Math.min(5,remaining)+' fotografías por vez.');
+ const prepared=[];
+ for(const [i,file] of files.entries()){
+  if(!file.size||file.size>25_000_000)throw Error('Cada foto original debe pesar hasta 25 MB.');
+  if(!['image/jpeg','image/png','image/webp'].includes(file.type)&&!(file.type===''&&/\.(jpe?g|png|webp)$/i.test(file.name)))throw Error('Usa fotos JPG, PNG o WEBP.');
+  progress(i+1,files.length);
+  if(file.size<=500_000){prepared.push(file);continue}
+  let url='',image,canvas;
+  try{
+   url=URL.createObjectURL(file);image=new Image();
+   await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=()=>reject(Error('No se pudo abrir la imagen.'));image.src=url;});
+   const w=image.naturalWidth,h=image.naturalHeight;if(!w||!h)throw Error('Imagen inválida.');
+   canvas=document.createElement('canvas');const scale=Math.min(1,1600/Math.max(w,h));canvas.width=Math.max(1,Math.round(w*scale));canvas.height=Math.max(1,Math.round(h*scale));
+   const ctx=canvas.getContext('2d');if(!ctx)throw Error('No se pudo preparar la foto.');ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(image,0,0,canvas.width,canvas.height);
+   const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.82));
+   if(!blob||!blob.size||blob.size>5_000_000)throw Error('No se pudo reducir el tamaño.');
+   prepared.push(blob.size<file.size?new File([blob],(file.name.replace(/\.[^.]+$/,'')||'Foto')+'.jpg',{type:'image/jpeg'}):file);
+  }catch{if(file.size>5_000_000)throw Error('No se pudo optimizar una foto. Selecciona una imagen JPG, PNG o WEBP más pequeña.');prepared.push(file)}
+  finally{if(image){image.onload=null;image.onerror=null;image.removeAttribute('src');}if(canvas){canvas.width=1;canvas.height=1}if(url)URL.revokeObjectURL(url);}
+ }
+ return prepared;
+}
+async function evidenceRequest(path,opts){try{return await api(path,opts)}catch(e){if(!e.network&&e.status!==503)throw e;await new Promise(resolve=>setTimeout(resolve,700));return await api(path,opts)}}
+
 function mount(root,initial){
  if(!root)return;
  const ctl={root,initial,view:initial||'Inicio',s:null,rev:null,week:monday(dateNow()),scope:'General',resident:'',search:'',filter:'Pendientes',assetScope:'Renara',assetResident:'',assetSearch:'',assetCategory:'',assetCondition:'',assetArchived:'Activos',pantrySearch:'',pantryFilter:'Todos',foodOptions:{days:'7',start:dateNow(),people:null,purchaseMode:'market'},foodPlan:null,foodRev:null,teamWeek:monday(dateNow()),teamTab:'Calendario',teamFilter:'',teamIndicatorMonth:dateNow().slice(0,7),teamIndicatorPerson:'',teamRequestFilter:'Pendientes',busy:false};
@@ -32,14 +63,14 @@ function mount(root,initial){
  const cur=()=>ctl.s,admin=()=>cur()?.role==='Administración',manager=()=>admin()||cur()?.role==='Encargada',pharmacyEditor=()=>manager()||cur()?.role==='Personal de farmacia';
  const teamQuery=(week=ctl.teamWeek,month=ctl.teamIndicatorMonth)=>'week='+encodeURIComponent(week)+'&indicatorMonth='+encodeURIComponent(month);
  const data=async()=>{const r=await api('state?'+teamQuery());if(ctl.rev!==r.rev)ctl.foodPlan=null;ctl.s=r.state;ctl.rev=r.rev;if(cur().role==='Colaborador')ctl.view='Equipo';else if(!manager()&&!['Equipo','Farmacia','Solicitudes','Inventario'].includes(ctl.view))ctl.view='Equipo';render()};
- const save=async(action,d,photos=[],requestId=crypto.randomUUID())=>{const week=action==='teamActivity'&&d.date?monday(d.date):ctl.teamWeek,indicatorMonth=action==='teamIndicator'&&d.date?d.date.slice(0,7):ctl.teamIndicatorMonth;try{let path='save',opts={method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,data:{...d,requestId},rev:ctl.rev})};if(['assetSave','teamActivity'].includes(action)&&photos.length){path=action==='teamActivity'?'activity-photos':'asset-photos';const form=new FormData();form.append('data',JSON.stringify({...d,requestId}));form.append('rev',String(ctl.rev));for(const file of photos)form.append('photo',file);opts={method:'POST',body:form};}const r=await api(path+'?'+teamQuery(week,indicatorMonth),opts);ctl.rev=r.rev;ctl.s=r.state;ctl.teamWeek=week;ctl.teamIndicatorMonth=indicatorMonth;if(action==='teamIndicator'&&ctl.teamIndicatorPerson&&ctl.teamIndicatorPerson!==d.person)ctl.teamIndicatorPerson='';return r.id}catch(e){if(e.status===409){const latest=await api('state?'+teamQuery());ctl.s=latest.state;ctl.rev=latest.rev;throw Error('Otra persona actualizó los registros. Se conservó tu formulario; revisa los datos y vuelve a guardar o cancela para actualizar la vista.')}throw e}};
+ const save=async(action,d,photos=[],requestId=crypto.randomUUID())=>{const week=action==='teamActivity'&&d.date?monday(d.date):ctl.teamWeek,indicatorMonth=action==='teamIndicator'&&d.date?d.date.slice(0,7):ctl.teamIndicatorMonth;try{let path='save',opts={method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action,data:{...d,requestId},rev:ctl.rev})};if(['assetSave','teamActivity'].includes(action)&&photos.length){path=action==='teamActivity'?'activity-photos':'asset-photos';const form=new FormData();form.append('data',JSON.stringify({...d,requestId}));form.append('rev',String(ctl.rev));for(const file of photos)form.append('photo',file);opts={method:'POST',body:form};}const r=await (photos.length?evidenceRequest:api)(path+'?'+teamQuery(week,indicatorMonth),opts);ctl.rev=r.rev;ctl.s=r.state;ctl.teamWeek=week;ctl.teamIndicatorMonth=indicatorMonth;if(action==='teamIndicator'&&ctl.teamIndicatorPerson&&ctl.teamIndicatorPerson!==d.person)ctl.teamIndicatorPerson='';return r.id}catch(e){if(e.status===409){const latest=await api('state?'+teamQuery());ctl.s=latest.state;ctl.rev=latest.rev;throw Error('Otra persona actualizó los registros. Se conservó tu formulario; revisa los datos y vuelve a guardar o cancela para actualizar la vista.')}throw e}};
 
  const findReq=id=>cur().requests.find(x=>x.id===id),findPh=id=>cur().pharmacy.find(x=>x.id===id),phName=p=>p.name+(p.strength?' · '+p.strength:'')+(p.scope==='Residente'?' · '+p.resident:'');
  function dialog(title,fields,submit,setup){
   root.querySelector('dialog')?.remove();
   const el=document.createElement('dialog');el.innerHTML='<form><div class="ops-head"><h2>'+E(title)+'</h2><button type="button" data-close>✕</button></div><div class="ops-fields">'+fields+'</div><p class="ops-error" role="alert"></p><div class="ops-actions"><button class="primary" type="submit">Guardar</button><button type="button" data-close>Cancelar</button></div></form>';
   root.querySelector('.ops').append(el);el.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>el.close());el.onclose=()=>el.remove();
-  const f=el.querySelector('form');if(setup)setup(f);
+  const f=el.querySelector('form');for(const b of f.querySelectorAll('[data-clear-evidence]'))b.onclick=()=>{if(!ctl.busy){const input=b.parentElement.querySelector('input[type=file]');if(input)input.value='';}};if(setup)setup(f);
   el.showModal();f.onsubmit=async ev=>{ev.preventDefault();if(ctl.busy)return;ctl.busy=true;const sb=f.querySelector('[type=submit]');sb.disabled=true;try{
    const d=Object.fromEntries(new FormData(f));for(const input of f.querySelectorAll('[data-op-date]'))if(!input.disabled&&input.name in d)d[input.name]=iso(d[input.name]);
    if(d.atDate)d.at=d.atDate+'T'+d.atTime;await submit(d,f);el.close();render();
@@ -230,21 +261,21 @@ function mount(root,initial){
   textField('Identificador / descripción distintiva (opcional)','code',p.code||'','text',false)+
   (admin()?dateField('Fecha de adquisición (opcional)','acquired',p.acquired||'',false)+numberField('Costo total (opcional)','cost',p.cost??'',false):'')+
   (personal?'':dateField('Próximo mantenimiento (opcional)','maintenance',p.maintenance||'',false))+textArea('Observaciones','note',p.note||'')+
-  '<div class="ops-wide ops-asset-photo-field"><strong>Fotografías de evidencia (opcional)</strong><p class="ops-muted">'+E(p.photos?.length?'Ya guardadas: '+p.photos.length+'. Puedes añadir otras.':'Adjunta fotos del bien, su ubicación o su estado.')+'</p>'+(remaining?'<label>Seleccionar fotos<input name="assetPhotoInput" type="file" accept="image/jpeg,image/png,image/webp" multiple></label><p class="ops-muted">JPG, PNG o WEBP · Hasta '+Math.min(5,remaining)+' fotos por vez, 5 MB cada una. Máximo 20 por ficha.</p>':'<p class="ops-muted">Esta ficha ya tiene 20 fotografías.</p>')+'<p class="ops-muted">Evita incluir personas o datos personales en las fotografías.</p></div>'+
+  '<div class="ops-wide ops-asset-photo-field"><strong>Fotografías de evidencia (opcional)</strong><p class="ops-muted">'+E(p.photos?.length?'Ya guardadas: '+p.photos.length+'. Puedes añadir otras.':'Adjunta fotos del bien, su ubicación o su estado.')+'</p>'+(remaining?'<label>Seleccionar fotos<input name="assetPhotoInput" type="file" accept="image/jpeg,image/png,image/webp" multiple></label><button type="button" data-clear-evidence>Quitar fotos seleccionadas</button><p class="ops-muted">JPG, PNG o WEBP · Hasta '+Math.min(5,remaining)+' fotos por vez, hasta 25 MB originales. Se optimizan automáticamente. Máximo 20 por ficha.</p>':'<p class="ops-muted">Esta ficha ya tiene 20 fotografías.</p>')+'<p class="ops-muted">Evita incluir personas o datos personales en las fotografías.</p></div>'+
   (id?textArea('Motivo del cambio (si cambia cantidad, ubicación o estado)','reason','',false):'')+
   message(personal?'Cada pertenencia se vincula a un solo residente. Registra objetos iguales con la misma unidad, ubicación y estado; no mezcles pertenencias de distintos residentes.': 'Registra una ficha por grupo de equipos iguales, con la misma ubicación y estado. Si una pieza tiene otro estado o ubicación, regístrala por separado.')+
   (admin()?message('El costo es informativo: no genera un gasto ni un pago.'):''),
-  async(d,f)=>{const photos=Array.from(f.querySelector('[name=assetPhotoInput]')?.files||[]);delete d.assetPhotoInput;
-   if(photos.length>Math.min(5,remaining)||photos.some(file=>!file.size||file.size>5_000_000))throw Error('Selecciona hasta '+Math.min(5,remaining)+' fotografías de 5 MB cada una.');
-   const submit=f.querySelector('[type=submit]'),close=f.querySelectorAll('[data-close]');if(photos.length){submit.textContent='Guardando fotos…';close.forEach(b=>b.disabled=true);}
-   try{await save('assetSave',{...d,id,scope,resident:p.resident||d.resident||''},photos,requestId);if(personal&&d.resident)ctl.assetResident=d.resident;}
+  async(d,f)=>{const originalPhotos=Array.from(f.querySelector('[name=assetPhotoInput]')?.files||[]);delete d.assetPhotoInput;
+   
+   const submit=f.querySelector('[type=submit]'),close=f.querySelectorAll('[data-close]');if(originalPhotos.length){submit.textContent='Preparando fotos…';close.forEach(b=>b.disabled=true);}
+   try{const photos=await prepareEvidencePhotos(originalPhotos,remaining,(i,n)=>{submit.textContent='Preparando foto '+i+' de '+n+'…'});if(photos.length)submit.textContent='Guardando fotos…';await save('assetSave',{...d,id,scope,resident:p.resident||d.resident||''},photos,requestId);if(personal&&d.resident)ctl.assetResident=d.resident;}
    finally{submit.textContent='Guardar';close.forEach(b=>b.disabled=false);}
   },f=>f.closest('dialog').addEventListener('cancel',e=>{if(ctl.busy)e.preventDefault()}));
  }
  function assetPhotoGallery(p,activity=false){
   const photos=p.photos||[];
   if(!photos.length)return '';
-  return '<details class="ops-asset-photos"><summary>Fotografías de evidencia ('+photos.length+')</summary><div class="ops-asset-photo-grid">'+photos.map((photo,i)=>{const url='/api/ops/'+(activity?'activity-photos':'asset-photos')+'/'+encodeURIComponent(p.id)+'/'+encodeURIComponent(photo.id);return '<figure><a href="'+E(url)+'" target="_blank" rel="noopener noreferrer"><img src="'+E(url)+'" loading="lazy" decoding="async" alt="'+E('Evidencia '+(i+1)+' de '+(activity?p.title:p.name))+'"></a><figcaption><a href="'+E(url)+'" target="_blank" rel="noopener noreferrer">Ver foto '+(i+1)+'</a> · '+E(fmt(photo.at||''))+'<br><a href="'+E(url+'?download=1')+'">Descargar</a></figcaption></figure>'}).join('')+'</div></details>';
+  return '<details class="ops-asset-photos"><summary>Fotografías de evidencia ('+photos.length+')</summary><div class="ops-asset-photo-grid">'+photos.map((photo,i)=>{const url='/api/ops/'+(activity?'activity-photos':'asset-photos')+'/'+encodeURIComponent(p.id)+'/'+encodeURIComponent(photo.id);return '<figure><a href="'+E(url)+'" target="_blank" rel="noopener noreferrer"><img data-evidence-src="'+E(url)+'" loading="lazy" decoding="async" alt="'+E('Evidencia '+(i+1)+' de '+(activity?p.title:p.name))+'"></a><figcaption><a href="'+E(url)+'" target="_blank" rel="noopener noreferrer">Ver foto '+(i+1)+'</a> · '+E(fmt(photo.at||''))+'<br><a href="'+E(url+'?download=1')+'">Descargar</a></figcaption></figure>'}).join('')+'</div></details>';
  }
  function assetRows(){
   const q=ctl.assetSearch.trim().toLowerCase(),personal=assetPersonal(),rows=inventoryAssets().filter(p=>(ctl.assetArchived==='Bajas'?p.archived:!p.archived)&&(!ctl.assetCategory||p.category===ctl.assetCategory)&&(!ctl.assetCondition||p.condition===ctl.assetCondition)&&[p.name,p.resident,p.location,p.category,p.code,p.note].join(' ').toLowerCase().includes(q)).sort((a,b)=>(a.resident||'').localeCompare(b.resident||'','es')||a.category.localeCompare(b.category,'es')||a.name.localeCompare(b.name,'es'));
@@ -321,13 +352,13 @@ function mount(root,initial){
    select('Estado','status',['Pendiente','En curso','Completada'],x.status||'Pendiente')+
    textArea('Objetivo de la actividad (opcional)','objective',x.objective||'')+
    textArea('Descripción / observaciones compartidas','note',x.note||'')+
-   '<div class="ops-wide ops-asset-photo-field"><strong>Fotografías de evidencia (opcional)</strong><p class="ops-muted">'+E(x.photos?.length?'Ya guardadas: '+x.photos.length+'. Puedes añadir otras.':'Adjunta imágenes de los materiales, la actividad o sus resultados.')+'</p>'+(remaining?'<label>Seleccionar fotos<input name="activityPhotoInput" type="file" accept="image/jpeg,image/png,image/webp" multiple></label><p class="ops-muted">JPG, PNG o WEBP · Hasta '+Math.min(5,remaining)+' fotos por vez, 5 MB cada una. Máximo 20 por actividad.</p>':'<p class="ops-muted">Esta actividad ya tiene 20 fotografías.</p>')+'</div>'+
+   '<div class="ops-wide ops-asset-photo-field"><strong>Fotografías de evidencia (opcional)</strong><p class="ops-muted">'+E(x.photos?.length?'Ya guardadas: '+x.photos.length+'. Puedes añadir otras.':'Adjunta imágenes de los materiales, la actividad o sus resultados.')+'</p>'+(remaining?'<label>Seleccionar fotos<input name="activityPhotoInput" type="file" accept="image/jpeg,image/png,image/webp" multiple></label><button type="button" data-clear-evidence>Quitar fotos seleccionadas</button><p class="ops-muted">JPG, PNG o WEBP · Hasta '+Math.min(5,remaining)+' fotos por vez, hasta 25 MB originales. Se optimizan automáticamente. Máximo 20 por actividad.</p>':'<p class="ops-muted">Esta actividad ya tiene 20 fotografías.</p>')+'</div>'+
    message('El equipo verá esta actividad y sus fotografías. Adjunta imágenes de residentes solo con la autorización correspondiente. No incluyas datos médicos confidenciales ni importes.'),
    async(d,f)=>{
-    const photos=Array.from(f.querySelector('[name=activityPhotoInput]')?.files||[]);delete d.activityPhotoInput;
-    if(photos.length>Math.min(5,remaining)||photos.some(file=>!file.size||file.size>5_000_000))throw Error('Selecciona hasta '+Math.min(5,remaining)+' fotografías de 5 MB cada una.');
-    const submit=f.querySelector('[type=submit]'),close=f.querySelectorAll('[data-close]');if(photos.length){submit.textContent='Guardando fotos…';close.forEach(b=>b.disabled=true)}
-    try{await save('teamActivity',{...d,id},photos,requestId);}
+    const originalPhotos=Array.from(f.querySelector('[name=activityPhotoInput]')?.files||[]);delete d.activityPhotoInput;
+    
+    const submit=f.querySelector('[type=submit]'),close=f.querySelectorAll('[data-close]');if(originalPhotos.length){submit.textContent='Preparando fotos…';close.forEach(b=>b.disabled=true)}
+    try{const photos=await prepareEvidencePhotos(originalPhotos,remaining,(i,n)=>{submit.textContent='Preparando foto '+i+' de '+n+'…'});if(photos.length)submit.textContent='Guardando fotos…';await save('teamActivity',{...d,id},photos,requestId);}
     finally{submit.textContent='Guardar';close.forEach(b=>b.disabled=false)}
    },f=>{
     f.objective.placeholder='Ej. Estimular la memoria y favorecer la convivencia mediante juegos de asociación.';
@@ -405,6 +436,7 @@ function mount(root,initial){
   const assetList=root.querySelector('[data-asset-list]');if(assetList){for(const key of ['assetCategory','assetCondition','assetArchived','assetSearch']){const input=root.querySelector('[name='+key+']');if(input)input[key==='assetSearch'?'oninput':'onchange']=()=>{ctl[key]=input.value;assetList.innerHTML=assetRows()}}}
 
  }
+ root.addEventListener('toggle',e=>{const details=e.target;if(!details.open||!details.classList.contains('ops-asset-photos'))return;for(const img of details.querySelectorAll('img[data-evidence-src]')){img.src=img.dataset.evidenceSrc;img.removeAttribute('data-evidence-src')}},true);
  root.onclick=async e=>{const b=e.target.closest('[data-op]');if(!b||!root.contains(b))return;const cmd=b.dataset.op,id=b.dataset.value;try{
   if(cmd==='view'){ctl.view=id;render()}else if(cmd==='refresh')await data();else if(cmd==='request')reqForm(id);else if(cmd==='decision')decisionForm(id);else if(cmd==='requestCancel')cancelRequest(id);else if(cmd==='pantryReceipt'&&admin())receiptForm(id);else if(cmd==='buildList')createList();else if(cmd==='menuPrev'||cmd==='menuNext'){ctl.week=dateAdd(ctl.week,cmd==='menuPrev'?-7:7);render()}else if(cmd==='menuEdit')menuForm();else if(cmd==='foodGenerate')await foodGenerate();else if(cmd==='foodSaveLists'||cmd==='foodSaveMenu')await foodPersist(cmd);else if(cmd==='scope'){ctl.scope=id;ctl.resident='';ctl.search='';render()}else if(cmd==='newPh'||cmd==='phEdit')pharmacyForm(id);else if(cmd==='phPrn'&&pharmacyEditor())prnForm(id);else if(cmd==='phReplacement'&&pharmacyEditor())replacementForm(id);else if(cmd==='phStock'&&pharmacyEditor())stockForm(id);else if(cmd==='phRequest'||cmd==='phLow')reqForm(cmd==='phRequest'?'Solicitud':'Por agotarse',id);else if(cmd==='phArchive')dialog('Archivar ficha',textArea('Motivo','reason','',true),d=>save('archivePharmacy',{...d,id}));else if(cmd==='pantryOpen'&&manager()){ctl.view='Inventario';ctl.assetScope='Despensa';render()}else if((cmd==='pantryAdd'||cmd==='pantryEdit')&&manager())pantryForm(id);else if(cmd==='pantryNotify'&&manager())pantryNotify(id);else if((cmd==='pantryArchive'||cmd==='pantryRestore')&&manager())pantryArchiveForm(id,cmd==='pantryRestore');else if(cmd==='assetScope'&&(id!=='Despensa'||manager())){ctl.assetScope=id;ctl.assetResident='';ctl.assetCategory='';ctl.assetCondition='';ctl.assetSearch='';ctl.assetArchived='Activos';render()}else if(cmd==='assetAdd'||cmd==='assetEdit')assetForm(id);else if(admin()&&(cmd==='assetArchive'||cmd==='assetRestore'))dialog(cmd==='assetArchive'?'Dar de baja equipo':'Reactivar equipo',message(cmd==='assetArchive'?'El bien dejará de aparecer en el inventario activo. Su historial se conservará; no se modifica la contabilidad.':'La ficha volverá al inventario activo, conservando su historial.')+textArea('Motivo','reason','',true),d=>save(cmd,{...d,id}));else if(cmd==='accessAdd'||cmd==='accessEdit')accessForm(id);
   else if(cmd==='teamTab'){ctl.teamTab=id;ctl.teamFilter='';render()}

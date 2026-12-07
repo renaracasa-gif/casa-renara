@@ -453,3 +453,19 @@ console.log('PASS inventory stationery, evidence creation and edits, protected s
  vm.runInContext('pantryArchiveForm("active")',context);assert.match(captured.html,/conservará su historial/);
  console.log('PASS correction UI: hide cancelled/removed from active rows, cancel with reason, display history and restore archived pantry item');
 }
+
+// Camera image preparation, retry of a lost response using exactly the same
+// multipart operation, and no hidden-gallery downloads.
+{
+ const ui=readFileSync(new URL('../dist/client/operations-ui.js',import.meta.url),'utf8');
+ let released=0,attempts=0,seen=[],canvas;
+ const context={File,Blob,setTimeout:fn=>fn(),URL:{createObjectURL:()=> 'blob:test',revokeObjectURL:()=>released++},Image:class{naturalWidth=4032;naturalHeight=3024;set src(v){if(v)this.onload()}removeAttribute(){}},document:{createElement:()=>canvas={width:0,height:0,getContext:()=>({fillRect(){},drawImage(){assert.equal(canvas.width,1600);assert.equal(canvas.height,1200)}}),toBlob:fn=>fn(new Blob([new Uint8Array(100_000)],{type:'image/jpeg'}))}},fetch:async(path,opts)=>{attempts++;seen.push(opts.body);if(attempts===1)throw TypeError('Load failed');return new Response(JSON.stringify({id:'saved'}),{status:200})}};
+ vm.createContext(context);vm.runInContext(ui.slice(ui.indexOf('const E='),ui.indexOf('function mount(')),context);
+ context.big=new File([new Uint8Array(6_000_000)],'camera.jpg',{type:'image/jpeg'});
+ const output=await vm.runInContext('prepareEvidencePhotos([big],20)',context);assert.equal(output[0].size,100_000);assert.equal(released,1);
+ context.small=new File([new Uint8Array(400)],'small.png',{type:'image/png'});assert.equal((await vm.runInContext('prepareEvidencePhotos([small],20)',context))[0],context.small);
+ await assert.rejects(vm.runInContext('prepareEvidencePhotos([big,big],1)',context),/Selecciona hasta 1/);
+ context.body=new FormData();context.body.append('data','same-operation');assert.equal((await vm.runInContext("evidenceRequest('asset-photos',{method:'POST',body})",context)).id,'saved');assert.equal(attempts,2);assert.equal(seen[0],seen[1]);
+ assert.match(ui,/img data-evidence-src=/);assert.match(ui,/addEventListener\('toggle'/);assert.match(ui,/Quitar fotos seleccionadas/);
+ console.log('PASS mobile evidence: sequential resize, size and count limits, retry same multipart ID, collapsed galleries defer downloads.');
+}

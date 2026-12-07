@@ -117,7 +117,8 @@ async function evidencePhotoRoute(req,env,s,row,db,u,role,activity=false){
  }
  if(!collection||req.method!=='POST')return json({error:'Operación no permitida.'},405);
  requireValue(Number(req.headers.get('content-length')||0)<=25_500_000,'Selecciona hasta 5 fotos de 5 MB cada una.');
- const form=await req.formData(),d=JSON.parse(String(form.get('data')||'null')),rev=Number(form.get('rev')),files=form.getAll('photo');
+ let form;try{form=await req.formData()}catch{return json({error:'La carga de fotografías se interrumpió o llegó incompleta. Conserva el formulario y vuelve a guardar.'},503)}
+ const d=JSON.parse(String(form.get('data')||'null')),rev=Number(form.get('rev')),files=form.getAll('photo');
  requireValue(d&&typeof d==='object'&&staffDocUUID(d.requestId),'No se pudo identificar la operación.');
  const prior=(s.operations?.audit||[]).find(x=>x.requestId===d.requestId&&x.actor.id===actor.id);
  const week=teamWeek(u.searchParams.get('week')),indicatorMonth=u.searchParams.get('indicatorMonth');if(indicatorMonth)teamIndicatorMonth(indicatorMonth);
