@@ -152,7 +152,7 @@ function opsPantryLink(s,p){
 const opsPantryStatus=p=>p.quantity===0?'Agotado':p.quantity<=p.minimum?'Por agotarse':'Disponible';
 const opsRequestOpen=r=>['Pendiente','Pospuesta','Aprobada'].includes(r.status);
 function opsCanCancelRequest(r,actor){
- if(!r||r.status==='Cancelada'||r.pantryReceipt||r.listId||r.depletionId||opsIsPharmacy(r)||!['Solicitud','Por agotarse','Agotado'].includes(r.type))return false;
+ if(!r||r.replacement||r.status==='Cancelada'||r.pantryReceipt||r.listId||r.depletionId||opsIsPharmacy(r)||!['Solicitud','Por agotarse','Agotado'].includes(r.type))return false;
  return actor.role==='Administración'||actor.role==='Encargada'&&opsRequestOpen(r)&&!!actor.email&&opsEmail(r.createdBy?.email||r.createdBy)===opsEmail(actor.email);
 }
 function opsPantryDuplicate(s,items,p){
@@ -199,15 +199,16 @@ function opsPantryView(s,p,actor){
 }
 function opsView(s,role,actor={role},week,indicatorMonth){
  const o=s.operations||{},admin=role==='Administración',manager=role==='Encargada',full=admin||manager;
- const team=teamView(s,actor,week,indicatorMonth);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],assets:[],assetResidents:[],stockEvents:[],pantry:[]};
+ const team=teamView(s,actor,week,indicatorMonth);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],assets:[],assetResidents:[],stockEvents:[],prnEvents:[],pantry:[]};
  const visiblePharmacy=(o.pharmacy||[]).filter(p=>opsVisiblePharmacy(s,p,admin));
  const requests=(o.requests||[]).filter(r=>(full||opsIsPharmacy(r))&&(admin||!r.pharmacyId||visiblePharmacy.some(p=>p.id===r.pharmacyId))).map(r=>{
-  const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,pantryId:r.pantryId,quantity:r.quantity,unit:r.unit,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,pantryReceipt:r.pantryReceipt?{pantryId:r.pantryReceipt.pantryId,mode:r.pantryReceipt.mode,quantity:r.pantryReceipt.quantity,unit:r.pantryReceipt.unit,before:r.pantryReceipt.before,after:r.pantryReceipt.after,at:r.pantryReceipt.at}:null,addedToList:!!r.listId,depletionRecorded:!!r.depletionId,canCancel:opsCanCancelRequest(r,actor),cancelReason:r.cancelReason,cancelledAt:r.cancelledAt,cancelledBy:r.cancelledBy};
+  const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,pantryId:r.pantryId,quantity:r.quantity,unit:r.unit,replacement:r.replacement,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,pantryReceipt:r.pantryReceipt?{pantryId:r.pantryReceipt.pantryId,mode:r.pantryReceipt.mode,quantity:r.pantryReceipt.quantity,unit:r.pantryReceipt.unit,before:r.pantryReceipt.before,after:r.pantryReceipt.after,at:r.pantryReceipt.at}:null,addedToList:!!r.listId,depletionRecorded:!!r.depletionId,canCancel:opsCanCancelRequest(r,actor),cancelReason:r.cancelReason,cancelledAt:r.cancelledAt,cancelledBy:r.cancelledBy};
   if(admin&&r.type==='Desperdicio'&&r.productId&&r.quantity!=null){const p=(s.superProducts||[]).find(p=>p.id===r.productId),st=p&&superStats(s,p);if(st?.price!=null&&p.unit===r.unit)v.estimatedCost=centsRound(st.price*r.quantity)}return v;
  });
  return {role,team,requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p,actor)):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
  pharmacy:visiblePharmacy.map(p=>admin?{...p,category:opsMedicationCategory(p.category),stock:opsStock(p)}:{id:p.id,scope:p.scope,resident:p.resident,category:opsMedicationCategory(p.category),name:p.name,strength:p.strength,unit:p.unit,minimum:p.minimum,dailyUse:p.dailyUse,regimen:p.regimen,note:p.note,lots:p.lots,stock:opsStock(p)}),
  assets:(o.assets||[]).filter(a=>opsAssetVisible(s,a,admin)).map(a=>opsAssetView(s,a,admin)),assetResidents:(admin?(s.residents||[]):opsResidents(s)).map(r=>({name:r.name,active:opsResidents(s).some(x=>x.name===r.name)})),
+ prnEvents:(o.stockEvents||[]).filter(e=>e.prn&&visiblePharmacy.some(p=>p.id===e.prn.recipientId)&&visiblePharmacy.some(p=>p.id===e.productId)).map(({cost,store,...e})=>e),
  stockEvents:full?(o.stockEvents||[]).filter(e=>admin||visiblePharmacy.some(p=>p.id===e.productId)).map(e=>{const {cost,store,...rest}=e;return admin?e:rest}):[],
  ...(admin?{access:o.access||[],audit:(o.audit||[]).slice(-100).reverse(),lists:(s.shoppingLists||[]).filter(l=>!l.template).map(l=>({id:l.id,name:superListTitle(l)}))}:{})};
 }
@@ -302,6 +303,7 @@ function opsApply(s,action,d,actor){
   opsReceivePantry(s,r,d.receipt,actor,stamp);result=r.id;
  }else if(action==='decision'){
   requireValue(admin,'Solo administración autoriza solicitudes.');const r=find(o.requests,d.id);
+  requireValue(!r.replacement,'Registra la reposición física desde la solicitud vinculada.');
   requireValue(r.status!=='Cancelada','Este aviso fue eliminado. Crea una solicitud nueva si corresponde.');
   requireValue(['Aprobada','Rechazada','Pospuesta','Atendida'].includes(d.status),'Elige una decisión.');
   requireValue(!r.listId||d.status==='Atendida','La solicitud ya se incorporó a una lista.');
@@ -337,6 +339,7 @@ function opsApply(s,action,d,actor){
   const scope=d.scope,category=opsMedicationCategory(d.category);requireValue(['General','Residente'].includes(scope)&&opsMedicationCategories.includes(category),'Selecciona inventario y categoría.');
   const resident=scope==='Residente'?opsRequireText(d.resident,'Selecciona residente.'):'';requireValue(scope==='General'||opsResidents(s).some(r=>r.name===resident)||old?.resident===resident,'Residente no disponible.');
   const name=opsRequireText(d.name,'Escribe el medicamento o insumo.'),unit=opsRequireText(d.unit,'Indica unidad de inventario.',40);
+  if(old&&(o.requests||[]).some(x=>x.replacement&&x.status!=='Atendida'&&(x.replacement.ownerId===old.id||x.replacement.recipientId===old.id)))requireValue(old.scope===scope&&old.resident===resident&&old.unit===unit&&old.name===name&&old.strength===opsText(d.strength,100),'Hay una reposición pendiente: no cambies la identidad del medicamento.');
   if(old&&old.lots?.length)requireValue(old.scope===scope&&old.resident===resident&&old.unit===unit,'No cambies propietario o unidad de un producto con existencias. Crea su ficha correcta.');
   requireValue(!o.pharmacy.some(p=>p!==old&&!p.archived&&p.scope===scope&&p.resident===resident&&normalized(p.name)===normalized(name)&&normalized(p.strength)===normalized(d.strength)),'Ya existe este producto en el inventario seleccionado.');
   const residentMedication=scope==='Residente'&&category==='Medicamento',administrationMode=residentMedication?(d.administrationMode??old?.regimen?.administrationMode??'Regular'):null;
@@ -377,6 +380,42 @@ function opsApply(s,action,d,actor){
   }
   if(old){old.history??=[];old.history.push({before:{...old,history:undefined,lots:undefined},at:stamp.createdAt,by:actor.email});Object.assign(old,values);result=old.id}
   else o.pharmacy.push({id,...values,lots:[],...stamp});
+ }else if(action==='pharmacyPrnUse'){
+  const recipient=find(o.pharmacy,d.id),source=find(o.pharmacy,d.sourceId||d.id),r=recipient.regimen;
+  const eligible=p=>!p.archived&&p.scope==='Residente'&&opsMedicationCategory(p.category)==='Medicamento'&&opsResidents(s).some(x=>x.name===p.resident);
+  requireValue(eligible(recipient)&&eligible(source)&&opsIsPRN(r)&&r.status==='Vigente','Selecciona un tratamiento PRN vigente del residente receptor.');
+  const at=opsAt(d.at),day=at.slice(0,10),qty=opsNumber(d.quantity,'Indica la cantidad efectivamente administrada.');
+  requireValue(qty>0&&(!r.start||day>=r.start)&&(!r.end||day<=r.end),'La toma no corresponde a la vigencia documentada.');
+  requireValue(r.dose&&r.route&&r.source&&r.indication&&d.verified===true,'Confirma una toma ya administrada, verificada contra la indicación clínica vigente.');
+  const reason=opsRequireText(d.reason,'Documenta el motivo de la toma.',300),reference=opsRequireText(d.reference,'Indica quién verificó la toma y su referencia clínica.',300);
+  const borrowed=source.id!==recipient.id;
+  if(borrowed){
+   requireValue(source.resident!==recipient.resident&&normalized(source.name)===normalized(recipient.name)&&source.strength&&normalized(source.strength)===normalized(recipient.strength)&&normalized(source.unit)===normalized(recipient.unit),'El medicamento, presentación y unidad documentados deben coincidir exactamente.');
+   requireValue(d.authorized===true,'Confirma autorización clínica, consentimiento correspondiente y que la operación está permitida por el protocolo de farmacia.');
+  }
+  const lot=find(source.lots||[],d.lotId);requireValue(opsUsableLot(lot,at)&&qty<=lot.quantity,'El lote no está disponible, está caducado o la cantidad excede las existencias registradas.');
+  const use=borrowed?'Otra salida':'Consumo de medicamento',delta=-qty,projection=opsProjectionMovement(source,lot,delta,'Salida',use,at,qty);
+  const replacementId=borrowed?crypto.randomUUID():'',prn={recipientId:recipient.id,recipient:recipient.resident,ownerId:source.id,owner:source.resident,medication:recipient.name,strength:recipient.strength,unit:recipient.unit,dose:r.dose,route:r.route,reference,borrowed,replacementId};
+  const after=superRound(lot.quantity+delta);lot.quantity=after;if(projection)source.projection=projection;
+  o.stockEvents.push({id,productId:source.id,lotId:lot.id,kind:'Salida',delta,quantity:qty,at,reason,after,use,prn,...stamp});
+  if(borrowed)o.requests.push({id:replacementId,type:'Solicitud',category:opsCategories[2],product:[source.name,source.strength,'Reposición a '+source.resident].filter(Boolean).join(' · '),productId:'',pharmacyId:source.id,quantity:qty,unit:source.unit,at,reason:'Reposición por consumo PRN registrado de '+recipient.resident,note:'Solicitar a la familia responsable de '+recipient.resident+' la reposición al propietario '+source.resident+'.',status:'Pendiente',replacement:{ownerId:source.id,owner:source.resident,recipientId:recipient.id,recipient:recipient.resident,medication:source.name,strength:source.strength,unit:source.unit,quantity:qty,received:0,eventId:id,receipts:[]},...stamp});
+ }else if(action==='pharmacyReplacement'){
+  requireValue(admin||role==='Encargada'||role==='Personal de farmacia','Acceso restringido a farmacia.');
+  const req=find(o.requests,d.id),rep=req.replacement;requireValue(rep&&req.status!=='Atendida','La reposición ya está completa o no existe.');
+  const owner=find(o.pharmacy,rep.ownerId);
+  requireValue(!owner.archived&&opsVisiblePharmacy(s,owner,admin)&&owner.scope==='Residente'&&owner.resident===rep.owner&&owner.name===rep.medication&&owner.strength===rep.strength&&owner.unit===rep.unit,'La ficha propietaria cambió; revisa con administración.');
+  const at=opsAt(d.at),qty=opsNumber(d.quantity,'Indica la cantidad real recibida.'),remaining=superRound(rep.quantity-rep.received);
+  requireValue(at>=req.at&&qty>0&&qty<=remaining&&d.verified===true,'Confirma la recepción real de la presentación correspondiente, sin superar lo pendiente ni registrar una fecha anterior al consumo.');
+  const reference=opsRequireText(d.reference,'Indica quién entregó y verificó la reposición.',300),expiry=opsDate(d.expiry,true),code=opsText(d.code,100);
+  requireValue(expiry&&expiry>=at.slice(0,10),'Registra una caducidad vigente del medicamento recibido.');
+  let lot=d.lotId?find(owner.lots||[],d.lotId):null;
+  if(lot)requireValue(!lot.voided&&lot.code===code&&lot.expiry===expiry,'El lote o la caducidad no coinciden.');
+  else lot={id:crypto.randomUUID(),code,expiry,quantity:0};
+  if(!d.lotId)(owner.lots??=[]).push(lot);
+  const projection=opsProjectionMovement(owner,lot,qty,'Entrada sin compra','Otra salida',at,qty);
+  lot.quantity=superRound(lot.quantity+qty);if(projection)owner.projection=projection;
+  o.stockEvents.push({id,productId:owner.id,lotId:lot.id,kind:'Entrada sin compra',delta:qty,quantity:qty,at,reason:'Reposición PRN · '+reference,after:lot.quantity,replacementId:req.id,...stamp});
+  rep.received=superRound(rep.received+qty);rep.receipts.push({eventId:id,quantity:qty,at,reference,by:actor.email});req.status=rep.received===rep.quantity?'Atendida':'Pendiente';req.decision='Recibido '+rep.received+' de '+rep.quantity+' '+rep.unit;req.decidedAt=stamp.createdAt;req.decidedBy=actor.email;result=req.id;
  }else if(action==='stock'){
   const p=find(o.pharmacy,d.id);requireValue(!p.archived&&opsVisiblePharmacy(s,p,admin),'Ficha no disponible.');
   requireValue(['Entrada por compra','Entrada sin compra','Salida','Conteo físico'].includes(d.kind),'Selecciona tipo de movimiento.');
@@ -441,7 +480,7 @@ function opsApply(s,action,d,actor){
   const {history,photos,...before}=a;(a.history??=[]).push({kind:archiving?'Baja':'Reactivación',at:stamp.createdAt,by:actor.email,reason,before});
   a.archived=archiving;a.archiveReason=archiving?reason:'';a.archivedAt=archiving?stamp.createdAt:'';a.updatedAt=stamp.createdAt;a.updatedBy=actor.email;result=a.id;
  }else if(action==='archivePharmacy'){
-  requireValue(admin,'Solo administración archiva fichas.');const p=find(o.pharmacy,d.id);requireValue(p.lots.every(l=>l.quantity===0),'Registra la salida o el conteo de existencias antes de archivar.');p.archived=true;p.archiveReason=opsRequireText(d.reason,'Indica motivo.');p.archivedAt=stamp.createdAt;result=p.id;
+  requireValue(admin,'Solo administración archiva fichas.');const p=find(o.pharmacy,d.id);requireValue(!(o.requests||[]).some(r=>r.replacement&&r.status!=='Atendida'&&(r.replacement.ownerId===p.id||r.replacement.recipientId===p.id)),'Hay una reposición PRN pendiente.');requireValue(p.lots.every(l=>l.quantity===0),'Registra la salida o el conteo de existencias antes de archivar.');p.archived=true;p.archiveReason=opsRequireText(d.reason,'Indica motivo.');p.archivedAt=stamp.createdAt;result=p.id;
  }else throw Error('Operación no permitida.');
  o.audit.push({id:crypto.randomUUID(),requestId,action,result,actor,at:stamp.createdAt});
  return result;

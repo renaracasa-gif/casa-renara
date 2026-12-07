@@ -29,3 +29,23 @@ const view={console,ctl:{scope:'Residente',resident:'Residente ficticio'},cur:()
 assert.match(captured.html,/Por razón necesaria \(PRN\)/);assert.match(captured.html,/<option value="PRN" selected>/);assert.equal(fields.dailyUse.disabled,true);assert.equal(fields.dailyUse.closest().hidden,true);assert.equal(fields.frequencyHours.disabled,true);assert.equal(fields.firstDoseTime.required,false);assert.equal(nodes['[data-scheduled-note]'].hidden,true);assert.equal(nodes['[data-prn-note]'].hidden,false);assert.equal(fields.dose.required,true);assert.equal(fields.route.required,true);assert.equal(fields.schedule.required,false);
 fields.administrationMode.value='Regular';fields.administrationMode.onchange();assert.equal(fields.dailyUse.disabled,false);assert.equal(fields.dailyUse.value,2);assert.equal(fields.frequencyHours.disabled,false);assert.equal(fields.firstDoseTime.required,true);assert.equal(nodes['[data-scheduled-note]'].hidden,false);
 console.log('PASS PRN: editable mode; no schedule/daily-use validation or forecast; prescribed details required if current; actual movement exactly once; legacy and regular behavior; conversion preserves physical quantities and audit; form controls');
+// Own and borrowed PRN administration; no real records or financial mutations.
+run(`s.residents.push({name:'Propietario ficticio',active:true});globalThis.recId=save('pharmacySave',{...d,name:'Prueba de fracciones',strength:'presentación de prueba',unit:'tabletas'},'recipient');globalThis.ownerId=save('pharmacySave',{...d,name:'Prueba de fracciones',strength:'presentación de prueba',unit:'tabletas',resident:'Propietario ficticio',administrationMode:'Regular',dailyUse:'',schedule:'Cada 24 horas'},'owner');globalThis.rec=s.operations.pharmacy.find(p=>p.id===recId);globalThis.owner=s.operations.pharmacy.find(p=>p.id===ownerId);save('stock',{id:recId,kind:'Entrada sin compra',quantity:1,at:superNow(),reason:'Prueba'},'recipient-entry');save('stock',{id:ownerId,kind:'Entrada sin compra',quantity:2,at:superNow(),reason:'Prueba'},'owner-entry');globalThis.own={id:recId,sourceId:recId,lotId:rec.lots[0].id,quantity:0.25,at:superNow(),reason:'Motivo confirmado',reference:'Profesional de prueba',verified:true};save('pharmacyPrnUse',own,'own-prn');globalThis.borrow={...own,sourceId:ownerId,lotId:owner.lots[0].id,quantity:0.5,authorized:true};`);
+assert.equal(run('rec.lots[0].quantity'),0.75);
+assert.throws(()=>run("save('pharmacyPrnUse',{...borrow,authorized:false},'unconfirmed')"),/autorización/);
+assert.throws(()=>run("save('pharmacyPrnUse',{...borrow,quantity:3},'excess')"),/existencias/);
+assert.equal(run('owner.lots[0].quantity'),2);
+run(`globalThis.borrowEvent=save('pharmacyPrnUse',borrow,'borrow');save('pharmacyPrnUse',borrow,'borrow');globalThis.request=s.operations.requests.find(r=>r.replacement?.eventId===borrowEvent);`);
+assert.equal(run('owner.lots[0].quantity'),1.5);assert.equal(run('rec.lots[0].quantity'),0.75);
+assert.equal(run('request.replacement.quantity'),0.5);assert.equal(run('request.status'),'Pendiente');assert.equal(run('s.operations.requests.filter(r=>r.replacement).length'),1);
+assert.equal(run("opsView(s,actor.role,actor).prnEvents.filter(e=>e.prn.borrowed).length"),1);
+assert.equal(run("opsView(s,'Colaborador',{...actor,role:'Colaborador'}).prnEvents.length"),0);
+run(`globalThis.replenish={id:request.id,quantity:0.25,at:superNow(),expiry:'2028-01-01',code:'Lote prueba',reference:'Recepción de prueba',verified:true};save('pharmacyReplacement',replenish,'part');save('pharmacyReplacement',replenish,'part');`);
+assert.equal(run('request.replacement.received'),0.25);assert.equal(run('request.status'),'Pendiente');assert.equal(run('owner.lots[1].quantity'),0.25);
+assert.throws(()=>run("save('pharmacyReplacement',{...replenish,quantity:0.5},'over')"),/superar/);
+run(`save('pharmacyReplacement',{...replenish,lotId:owner.lots[1].id},'final');`);
+assert.equal(run('request.status'),'Atendida');assert.equal(run('owner.lots[1].quantity'),0.5);assert.equal(run('rec.lots[0].quantity'),0.75);
+assert.throws(()=>run("save('pharmacyReplacement',replenish,'duplicate')"),/completa/);
+assert.equal(run('s.records.length'),1);
+assert.match(ui,/Registrar toma PRN/);assert.match(ui,/Registrar reposición recibida/);
+console.log('PASS PRN fractional own/borrowed consumption, consent verification, duplicate prevention, partial replacement, private views and no ledger changes');
