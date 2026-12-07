@@ -244,7 +244,7 @@ function migratePayrollV3(s){
 function closedPayrollRecords(s,person,period){return (s.payrollSettlements||[]).filter(x=>sameEmployee(s,person,x.person)&&x.period.key===period.key).flatMap(x=>{const r=(s.records||[]).find(r=>!r.voided&&r.kind==='Nómina'&&(r.id===x.recordId||r.settlementId===x.id));return r?[r]:[]})}
 
 // Receipt model uses the confirmed payment's own snapshots, never today's calculated payroll.
-function payrollReceiptModel(s,r){
+function payrollReceiptModel(s,r,original=false){
  const settlement=(s.payrollSettlements||[]).find(x=>x.id===r.settlementId||x.recordId===r.id);
  const period=settlement?.period||r.coverage||null;
  const periodLabel=period?.start&&period?.end?formatDMY(period.start)+(period.end!==period.start?' al '+formatDMY(period.end):''):shortDateText(r.period?periodTitle(r.period):r.coverage||'Periodo no especificado');
@@ -274,7 +274,12 @@ function payrollReceiptModel(s,r){
  }
  const listed=moneyTotal(deductions);if(retained>listed)deductions.push({description:'Otros descuentos registrados de préstamos / anticipos',amount:centsRound(retained-listed)});
  const sumLines=centsRound(lines.reduce((n,l)=>n+l.amount,0));if(!settlement&&gross!==sumLines)unallocated=centsRound(gross-sumLines);
- return {person:r.person||r.beneficiary||'Colaborador',folio:r.folio||'',date:r.date,periodLabel,frequency:period?.frequency||period?.type||'',partial:!!r.payrollPartial,legacy:!settlement&&!r.payrollPartial,lines,deductions,gross:centsRound(gross),prior:centsRound(prior),retained:centsRound(retained),net:centsRound(r.amount),correctedExpectedNet,correctionReason,incidenceTotal,correctionDifference:correctedExpectedNet==null?null:centsRound(r.amount-correctedExpectedNet),unallocated,method:r.method||r.account||'Sin especificar',account:r.account||'',note:r.receiptNote??r.note??''};
+ // Presentation-only corrections are tied to the original line and values;
+ // stale labels cannot overwrite a subsequent financial reconciliation.
+ const presentation=original?null:r.receiptPresentation;
+ const applyLabels=(rows,changes)=>{for(const [i,l] of rows.entries()){const c=changes?.find(x=>x.index===i&&x.original===l.description&&x.amount===l.amount&&(x.paid??0)===(l.paid??0));if(c)l.description=c.description}};
+ applyLabels(lines,presentation?.lines);applyLabels(deductions,presentation?.deductions);
+ return {person:presentation?.name||r.person||r.beneficiary||'Colaborador',folio:r.folio||'',date:r.date,periodLabel,frequency:period?.frequency||period?.type||'',partial:!!r.payrollPartial,legacy:!settlement&&!r.payrollPartial,lines,deductions,gross:centsRound(gross),prior:centsRound(prior),retained:centsRound(retained),net:centsRound(r.amount),correctedExpectedNet,correctionReason,incidenceTotal,correctionDifference:correctedExpectedNet==null?null:centsRound(r.amount-correctedExpectedNet),unallocated,method:r.method||r.account||'Sin especificar',account:r.account||'',note:r.receiptNote??r.note??''};
 }
 function payrollPeriodRecords(s,person,period,anchor){
  const month=anchor.slice(0,7);

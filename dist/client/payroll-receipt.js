@@ -20,7 +20,7 @@ async function payrollReceiptBlob(r){
  header('CASA RENARA',M,H-26,16,bold);header('COMPROBANTE DE PAGO DE NÓMINA',M,H-46,9,bold);
  header(model.folio,R-bold.widthOfTextAtSize(clean(model.folio),12),H-26,12,bold);header('MXN',R-font.widthOfTextAtSize('MXN',9),H-46,9);
  heading(model.partial?'Abono parcial registrado':'Pago registrado');
- paragraph('Colaborador: '+model.person,11);paragraph('Fecha efectiva: '+fmt(model.date)+'   |   Periodo: '+model.periodLabel);paragraph('Método: '+model.method+(model.account&&model.account!==model.method?'   |   Cuenta: '+model.account:''));y-=6;
+ paragraph('Colaborador: '+model.person,11);if(r.person&&model.person!==r.person)paragraph('Nombre en el registro de nómina: '+r.person,8.5,muted);paragraph('Fecha efectiva: '+fmt(model.date)+'   |   Periodo: '+model.periodLabel);paragraph('Método: '+model.method+(model.account&&model.account!==model.method?'   |   Cuenta: '+model.account:''));y-=6;
  heading(model.correctedExpectedNet==null?'Desglose de conceptos':'Desglose de conceptos · corregido');
  const showCoverage=!model.partial&&!model.legacy&&model.lines.some(l=>l.paid>0),conceptSize=9.5,colWidth=showCoverage?310:395;
  rect(M,y-6,W-2*M,18,sage);text('Concepto',M+5,y,9.5,bold,green);if(showCoverage)text('Devengado',R-172,y,9,bold,green);right(showCoverage?'Cubierto antes':'Importe',y,9.5,bold,green);y-=19;
@@ -50,7 +50,27 @@ async function payrollReceiptBlob(r){
  page.drawText('Comprobante interno administrativo · Casa Renara',{x:M,y:27,size:8,font,color:muted});const footer='Página 1 / 1';page.drawText(footer,{x:R-font.widthOfTextAtSize(footer,8),y:27,size:8,font,color:muted});
  return new Blob([await doc.save()],{type:'application/pdf'});
 }
+function payrollReceiptCorrectionForm(r){
+ if(!r||!isActualPayrollPayment(r)||!r.folio)return toast('Selecciona un comprobante emitido de un pago de nómina vigente.');
+ const model=payrollReceiptModel(state,r),account=r.account||'',method=r.method||'';
+ const oldOptions=(values,old)=>values.includes(old)?values:[old,...values];
+ const concepts=model.lines.map((l,i)=>inp('Concepto '+(i+1)+' · '+cash(l.amount)+(l.paid?' · cubierto '+cash(l.paid):''),'receiptLine'+i,l.description)).join('');
+ const deductions=model.deductions.map((l,i)=>inp('Descuento '+(i+1)+' · '+cash(l.amount),'receiptDeduction'+i,l.description)).join('');
+ const history=(r.history||[]).map(h=>[fmt(h.at?.slice(0,10)),esc(h.reason||'Edición'),esc(h.actor||'')]);
+ openForm('Corregir comprobante '+r.folio,'<p class="wide payroll-callout"><strong>'+esc(r.person)+' · '+cash(r.amount)+'</strong><br>Periodo: '+esc(model.periodLabel)+'<br>El folio, importe, periodo y guardias cubiertas se conservan. Corrige los datos impresos o los datos reales del pago; no se generará otro egreso.</p>'+
+ inp('Nombre completo en el comprobante','receiptName',model.person)+inp('Fecha efectiva del pago','date',r.date,'date')+
+ sel('Cuenta de salida (si no consta, dejar igual)','account',oldOptions(acct,account),account)+sel('Método de pago (si no consta, dejar igual)','method',oldOptions(['Efectivo','Transferencia','Tarjeta'],method),method)+
+ '<label class="wide"><input type="checkbox" name="confirmPaymentData" value="yes"> Si modifiqué fecha, cuenta o método, confirmo que corresponden al dinero realmente entregado. Se actualizará también el movimiento contable existente.</label>'+
+ '<div class="wide payroll-callout"><strong>Desglose del comprobante</strong><p>Puedes corregir los nombres de los conceptos y descuentos. Los importes se conservan; para cambiar el cálculo usa el apartado de ajustes de nómina.</p></div>'+concepts+deductions+
+ label('Observaciones del comprobante','<textarea name="note" rows="4">'+esc(model.note)+'</textarea>',true)+
+ label('Motivo de la corrección','<textarea name="reason" rows="2" required maxlength="1000"></textarea>',true)+sel('Descargar comprobante corregido','receiptDownload',['Sí','No'],'Sí')+
+ (history.length?'<details class="wide"><summary>Historial de cambios</summary>'+tbl(['Fecha','Motivo','Usuario'],history)+'</details>':''),async d=>{
+  const id=await saveData('payrollReceiptCorrect',{id:r.id,name:d.receiptName,date:d.date,account:d.account||'',method:d.method||'',confirmPaymentData:d.confirmPaymentData==='yes',lines:model.lines.map((_,i)=>d['receiptLine'+i]),deductions:model.deductions.map((_,i)=>d['receiptDeduction'+i]),note:d.note||'',reason:d.reason});
+  if(d.receiptDownload==='Sí')setTimeout(()=>Promise.resolve().then(()=>receipt(state.records.find(x=>x.id===id))).catch(()=>toast('Corrección guardada. Descarga el comprobante desde Historial.')),0);
+ });
+}
 function payrollReceiptForm(r){
+ if(r?.folio&&isActualPayrollPayment(r))return payrollReceiptCorrectionForm(r);
  const cancelled=r.receiptStatus==='Cancelado',title=cancelled?'Reemitir comprobante':r.folio?'Editar observaciones del comprobante':'Emitir comprobante de nómina';
  openForm(title,'<p class="wide payroll-callout">'+esc(r.person)+' · '+fmt(r.date)+' · '+cash(r.amount)+'<br>Se conserva el pago original, su fecha y su importe. No se registra un nuevo egreso.</p>'+label('Observaciones del comprobante','<textarea name="note" rows="4">'+esc(r.receiptNote??r.note??'')+'</textarea>',true)+(cancelled?inp('Motivo de reemisión','reason'):''),
  async d=>{await saveData('payrollReceipt',{id:r.id,note:d.note,reason:d.reason});try{await receipt(state.records.find(x=>x.id===r.id))}catch{toast('Comprobante emitido. Descárgalo desde Historial.')}});
@@ -64,5 +84,5 @@ function payrollReceiptOpen(id){
 function payrollPeriodReceiptPanel(person,anchor){
  const p=state.staff.find(x=>x.name===person),e=employment(p||{}),period=e.frequency==='Por guardia realizada'?null:salaryPeriodForDate(p||{},anchor),rows=payrollPeriodRecords(state,person,period,anchor);
  if(rows.length===1)return payrollReceiptOpen(rows[0].id);
- panel('Comprobantes · '+person,'<p>Elige un pago registrado. Cada comprobante corresponde al importe realmente entregado, sin duplicar egresos.</p>'+tbl(['Fecha de pago','Periodo','Importe','Folio',''],rows.map(r=>[fmt(r.date),esc(payrollReceiptModel(state,r).periodLabel),cash(r.amount),esc(r.folio||'Sin emitir'),btn('Comprobante','payrollReceipt',r.id)])));
+ panel('Comprobantes · '+person,'<p>Elige un pago registrado. Cada comprobante corresponde al importe realmente entregado, sin duplicar egresos.</p>'+tbl(['Fecha de pago','Periodo','Importe','Folio',''],rows.map(r=>[fmt(r.date),esc(payrollReceiptModel(state,r).periodLabel),cash(r.amount),esc(r.folio||'Sin emitir'),actions(btn('Comprobante','payrollReceipt',r.id),r.folio&&isActualPayrollPayment(r)?btn('Corregir comprobante','payrollReceiptCorrect',r.id):'')])));
 }

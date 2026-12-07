@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "python3 build.py",
-    "test": "node tests/residents.cjs && node tests/monthly-reconciliation.cjs && node tests/receipts.cjs && node tests/resident-receipt.cjs && node tests/form-reset.cjs && node tests/payroll-submit.cjs && node tests/weekly-payroll.cjs && node tests/staff-hire-date.cjs && node tests/payroll-pdf.cjs && node tests/shopping.cjs && node tests/pharmacy-prn.cjs && node tests/operations-http.mjs && node tests/food-planning.mjs && node tests/pantry-receipts.mjs && node tests/supabase-adapter.mjs",
+    "test": "node tests/residents.cjs && node tests/monthly-reconciliation.cjs && node tests/receipts.cjs && node tests/resident-receipt.cjs && node tests/form-reset.cjs && node tests/payroll-submit.cjs && node tests/weekly-payroll.cjs && node tests/staff-hire-date.cjs && node tests/payroll-pdf.cjs && node tests/payroll-receipt-correction.cjs && node tests/shopping.cjs && node tests/pharmacy-prn.cjs && node tests/operations-http.mjs && node tests/food-planning.mjs && node tests/pantry-receipts.mjs && node tests/supabase-adapter.mjs",
     "dev": "npm run build && wrangler dev",
     "deploy": "npm run build && wrangler deploy"
   },

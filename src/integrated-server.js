@@ -19,6 +19,33 @@ function integratedAction(s,action,d,actor){
   const note=d.note.trim();if(r.folio&&r.receiptStatus!=='Cancelado'&&(r.receiptNote??r.note??'')===note)return r.id;
   edit(r,{receiptNote:note},d.reason||'Emisión o actualización de observaciones del comprobante de nómina');allocFolio(r);return r.id;
  }
+ // Correct an existing payroll receipt without creating a second financial entry.
+ if(action==='payrollReceiptCorrect'){
+  const r=get(s.records,d.id);
+  requireValue(isActualPayrollPayment(r)&&r.folio,'Selecciona un comprobante de nómina vigente o cancelado que corresponda a un pago real.');
+  requireValue(nonempty(d.reason)&&d.reason.trim().length<=1000,'Explica el motivo de la corrección.');
+  requireValue(nonempty(d.name)&&d.name.trim().length<=160&&typeof d.note==='string'&&d.note.length<=10000,'Revisa el nombre y las observaciones del comprobante.');
+  date(d.date);requireValue(d.date<=new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City'}).format(new Date()),'La fecha efectiva no puede ser futura.');
+  requireValue(accounts.includes(d.account)||d.account===(r.account||''),'Selecciona la cuenta real del pago.');
+  requireValue(['Efectivo','Transferencia','Tarjeta'].includes(d.method)||d.method===(r.method||''),'Selecciona el método real del pago.');
+  const changedDate=d.date!==r.date,changedAccount=d.account!==(r.account||''),changedMethod=d.method!==(r.method||'');
+  if(changedDate||changedAccount||changedMethod)requireValue(d.confirmPaymentData===true,'Confirma que la fecha, cuenta y método corresponden al pago realmente entregado.');
+  // Never rewrite a cash movement that belongs to the closed opening balance.
+  if((changedDate||changedAccount)&&s.cut?.date)requireValue(r.date>s.cut.date&&d.date>s.cut.date,'La fecha o cuenta pertenece a un corte de caja ya cerrado; corrige la conciliación histórica antes de modificarla.');
+  const original=payrollReceiptModel(s,r,true);
+  const labels=(rows,values)=>{requireValue(Array.isArray(values)&&values.length===rows.length,'Cambió el desglose. Reabre el comprobante antes de corregirlo.');return rows.flatMap((l,index)=>{const value=values[index];requireValue(nonempty(value)&&value.trim().length<=350,'Completa cada descripción sin exceder 350 caracteres.');return value.trim()===l.description?[]:[{index,original:l.description,amount:l.amount,paid:l.paid??0,description:value.trim()}]})};
+  const presentation={name:d.name.trim(),lines:labels(original.lines,d.lines),deductions:labels(original.deductions,d.deductions)};
+  const values={receiptPresentation:presentation,receiptNote:d.note.trim(),receiptStatus:'Emitido',...(changedDate?{date:d.date}:{}),...(changedAccount?{account:d.account}:{}),...(changedMethod?{method:d.method}:{})};
+  const unchanged=Object.entries(values).every(([k,v])=>JSON.stringify(r[k])===JSON.stringify(v));if(unchanged)return r.id;
+  if(changedDate){
+   // The settlement and its loan recoveries describe the same payment date.
+   const settlements=(s.payrollSettlements||[]).filter(x=>x.recordId===r.id||r.settlementId&&x.id===r.settlementId);
+   for(const x of settlements)edit(x,{date:d.date},d.reason.trim());
+   const settlementIds=new Set(settlements.map(x=>x.id));
+   for(const x of (s.loanRecoveries||[]))if(!x.voided&&(settlementIds.has(x.settlementId)||x.source==='payrollPartial'&&x.paymentId===r.id||x.source==='payrollReconciliation'&&x.payrollPaymentId===r.id))edit(x,{date:d.date},d.reason.trim());
+  }
+  edit(r,values,d.reason.trim());return r.id;
+ }
  if(action==='spendEdit'){
  const old=get(s.records,d.id);requireValue(old.kind==='Gasto'&&!old.voided,'Selecciona un egreso activo de este módulo.');requireValue(nonempty(d.reason),'Explica la corrección.');const linked=s.records.some(r=>!r.voided&&r.link===old.id);requireValue(!linked||(d.amount===old.amount&&d.account===old.account&&d.person===old.person&&(d.reimbursable!==false)===(old.reimbursable!==false)),'Esta compra ya tiene un reembolso vinculado. Puedes editar su concepto, categoría y observaciones; para cambiar importe u origen, corrige primero el reembolso.');const clone=structuredClone(s);const id=integratedAction(clone,'spend',{...d,id:undefined,requestId:crypto.randomUUID(),status:'Confirmado'},actor);const fresh=get(clone.records,id);const {id:unused,history,...values}=fresh;edit(old,{...values,requestId:old.requestId,attachment:d.attachment||old.attachment,folio:old.folio,receiptStatus:old.folio?'Cancelado':old.receiptStatus},d.reason);s.customCategories=clone.customCategories;return old.id;
  }
