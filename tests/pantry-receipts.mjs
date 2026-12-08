@@ -52,3 +52,53 @@ vm.createContext(context);vm.runInContext(ui.slice(ui.indexOf('const E='),ui.ind
 const html=vm.runInContext('reqCards()',context);assert.match(html,/Registrar recepción en despensa/);assert.match(html,/Despensa actualizada/);
 vm.runInContext('receiptForm("old")',context);assert.match(captured.html,/Entrada recibida/);assert.match(captured.html,/Existencia física total/);assert.match(captured.html,/Cantidad real/);assert(!captured.html.includes('value="5"'));assert.match(captured.html,/Arroz · 2 kg/);
 console.log('PASS pantry receipt UI: actual received vs total, no implicit requested quantity, explicit old-request action and linked receipt status.');
+
+// Cleaning and hygiene stock is a separate physical inventory with the same
+// audited count/replenishment workflow, without touching food or accounting.
+const beforeCleaning=get();
+const seeded=structuredClone(beforeCleaning);
+seeded.superProducts.push({id:'soap',name:'Jabón líquido',category:'Limpieza',unit:'L'},{id:'bags',name:'Bolsas de basura',category:'Desechables',unit:'pza'});
+row={rev:row.rev,body:JSON.stringify(seeded)};
+const cleaning={inventory:'Limpieza',productId:'soap',quantity:2.5,minimum:1,at:now,note:'Conteo de aseo'};
+assert.equal((await save(care,'pantrySave',cleaning)).status,400);
+assert.equal((await save(manager,'pantrySave',{...cleaning,inventory:'Despensa'})).status,400);
+assert.equal((await save(manager,'pantrySave',{...cleaning,productId:'rice'})).status,400);
+assert.equal((await save(manager,'pantrySave',{...cleaning,inventory:'Otra'})).status,400);
+const created=await save(manager,'pantrySave',cleaning);assert.equal(created.status,200,await created.clone().text());
+const cr=await created.json(),cid=cr.id;assert.equal(cr.state.cleaning[0].quantity,2.5);assert.equal(cr.state.cleaning[0].productId,'soap');assert.equal(cr.state.cleaning[0].status,'Disponible');assert.equal(cr.state.pantry.length,beforeCleaning.operations.pantry.length);
+assert.equal((await save(manager,'pantrySave',cleaning)).status,400);
+assert.equal((await save(manager,'pantrySave',{id:cid,quantity:0,minimum:1,at:now})).status,400);
+const low=await save(manager,'pantrySave',{inventory:'Limpieza',id:cid,quantity:0.5,minimum:1,at:now});assert.equal(low.status,200);assert.equal((await low.json()).state.cleaning[0].status,'Por agotarse');
+assert.equal((await save(manager,'pantryNotify',{id:cid,quantity:3})).status,400);
+const notified=await save(manager,'pantryNotify',{inventory:'Limpieza',id:cid,quantity:3});assert.equal(notified.status,200);
+const nt=await notified.json(),rid=nt.id;assert.equal(nt.state.requests.find(r=>r.id===rid).category,'Limpieza');
+assert.equal(nt.state.cleaning[0].pendingNotice.id,rid);
+assert.equal((await save(manager,'pantryNotify',{inventory:'Limpieza',id:cid,quantity:3})).status,400);
+assert.equal((await save(manager,'pantryArchive',{inventory:'Limpieza',id:cid,reason:'Pendiente'})).status,400);
+const wrongReceipt=await save(owner,'decision',{id:rid,status:'Atendida',receipt:{mode:'entrada',pantryId:'existing',quantity:3}});assert.equal(wrongReceipt.status,400);
+const received=await save(owner,'decision',{id:rid,status:'Atendida',receipt:{mode:'entrada',pantryId:cid,quantity:2.25}},'cleaning-receipt');assert.equal(received.status,200,await received.clone().text());
+const rec=await received.json();assert.equal(rec.state.cleaning[0].quantity,2.75);assert.equal(rec.state.requests.find(r=>r.id===rid).pantryReceipt.inventory,'Limpieza');
+assert.equal((await save(owner,'pantryReceipt',{id:rid,receipt:{mode:'entrada',pantryId:cid,quantity:2.25}})).status,400);
+const removed=await save(manager,'pantryArchive',{inventory:'Limpieza',id:cid,reason:'Prueba de eliminación'});assert.equal(removed.status,200);assert.equal((await removed.json()).state.cleaning[0].archived,true);
+assert.equal((await save(manager,'pantryRestore',{inventory:'Limpieza',id:cid,reason:'Restauración'})).status,200);
+const generalReq=await save(manager,'request',{type:'Solicitud',category:'Limpieza',productId:'bags',quantity:4,at:now});assert.equal(generalReq.status,200,await generalReq.clone().text());
+const bagReq=(await generalReq.json()).id;
+assert.equal((await save(owner,'decision',{id:bagReq,status:'Aprobada'})).status,200);
+const bagList=await save(owner,'approvedList',{name:'Limpieza semanal',date:now.slice(0,10)});assert.equal(bagList.status,200,await bagList.clone().text());
+assert(get().shoppingLists.find(l=>l.name==='Limpieza semanal').items.some(i=>i.productId==='bags'&&i.quantity===4&&i.category==='Desechables'));
+assert.equal((await save(owner,'decision',{id:bagReq,status:'Atendida',receipt:{mode:'total',name:'Bolsas de basura',unit:'pza',quantity:4}})).status,200);
+assert.deepEqual(get().operations.pantry,beforeCleaning.operations.pantry);assert.deepEqual(get().records,beforeCleaning.records);assert.deepEqual(get().superPurchases,beforeCleaning.superPurchases);assert.deepEqual(get().superDepletions,beforeCleaning.superDepletions);
+const careView=(await (await call(care,'/api/ops/state')).json()).state;assert.deepEqual(careView.cleaning,[]);assert(!careView.requests.some(r=>r.id===rid));
+const planAfter=(await (await call(owner,'/api/ops/food-plan?days=7&people=2&start='+now.slice(0,10))).json()).plan;
+assert.equal(planAfter.rows.find(r=>r.name==='Arroz').count,4);assert(!JSON.stringify(planAfter.menu||[]).includes('Jabón líquido'));
+console.log('PASS cleaning inventory: separate catalog and counts, permissions, status/history, linked purchase request and real receipt, archives, food and ledger preserved.');
+
+// Use the same UI builders to verify the selected inventory and receipt routing.
+const cleanContext={cur:()=>({products:seeded.superProducts,pantry:[{id:'rice',name:'Arroz',unit:'kg',quantity:4,minimum:1,status:'Disponible',at:now}],cleaning:[{id:'soap',name:'Jabón líquido',unit:'L',quantity:2.75,minimum:1,status:'Disponible',at:now}]}),ctl:{assetScope:'Limpieza',pantrySearch:'',pantryFilter:'Todos'},dialog:(title,html,submit,setup)=>captured={title,html,submit,setup},save:(action,data)=>({action,data})};
+vm.createContext(cleanContext);
+vm.runInContext(ui.slice(ui.indexOf('const E='),ui.indexOf('async function api('))+'\n'+ui.slice(ui.indexOf(' const pantryItems='),ui.indexOf(' function assetView('))+'\n'+ui.slice(ui.indexOf(' function receiptEligible('),ui.indexOf(' function createList(')),cleanContext);
+const cleanHtml=vm.runInContext('pantryView("")',cleanContext);assert.match(cleanHtml,/Inventario de limpieza e higiene/);assert.match(cleanHtml,/Jabón líquido/);assert(!cleanHtml.includes('Arroz'));assert(!cleanHtml.includes('Planear compras y menús'));
+vm.runInContext('pantryForm("")',cleanContext);assert.match(captured.html,/Jabón líquido/);assert.match(captured.html,/Bolsas de basura/);assert(!captured.html.includes('Arroz'));assert.equal(captured.submit({name:'Desengrasante'}).data.inventory,'Limpieza');
+const receiptHtml=vm.runInContext('receiptFields({category:"Limpieza",type:"Solicitud",product:"Jabón líquido",unit:"L"})',cleanContext);assert.match(receiptHtml,/Actualizar inventario de limpieza/);assert.match(receiptHtml,/Jabón líquido · 2.75 L/);assert(!receiptHtml.includes('Arroz'));
+assert.match(ui,/button\('Limpieza e higiene','assetScope','Limpieza'/);
+console.log('PASS cleaning inventory UI: dedicated navigation, filtered rows/catalog, correct form scope and receipt targets.');
