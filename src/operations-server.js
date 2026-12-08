@@ -199,7 +199,7 @@ function opsPantryView(s,p,actor){
 }
 function opsView(s,role,actor={role},week,indicatorMonth){
  const o=s.operations||{},admin=role==='Administración',manager=role==='Encargada',full=admin||manager;
- const team=teamView(s,actor,week,indicatorMonth);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],assets:[],assetResidents:[],stockEvents:[],prnEvents:[],pantry:[]};
+ const team=teamView(s,actor,week,indicatorMonth);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],pharmacyReceipts:[],assets:[],assetResidents:[],stockEvents:[],prnEvents:[],pantry:[]};
  const visiblePharmacy=(o.pharmacy||[]).filter(p=>opsVisiblePharmacy(s,p,admin));
  const requests=(o.requests||[]).filter(r=>(full||opsIsPharmacy(r))&&(admin||!r.pharmacyId||visiblePharmacy.some(p=>p.id===r.pharmacyId))).map(r=>{
   const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,pantryId:r.pantryId,quantity:r.quantity,unit:r.unit,replacement:r.replacement,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,pantryReceipt:r.pantryReceipt?{pantryId:r.pantryReceipt.pantryId,mode:r.pantryReceipt.mode,quantity:r.pantryReceipt.quantity,unit:r.pantryReceipt.unit,before:r.pantryReceipt.before,after:r.pantryReceipt.after,at:r.pantryReceipt.at}:null,addedToList:!!r.listId,depletionRecorded:!!r.depletionId,canCancel:opsCanCancelRequest(r,actor),cancelReason:r.cancelReason,cancelledAt:r.cancelledAt,cancelledBy:r.cancelledBy};
@@ -207,6 +207,7 @@ function opsView(s,role,actor={role},week,indicatorMonth){
  });
  return {role,team,requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p,actor)):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
  pharmacy:visiblePharmacy.map(p=>admin?{...p,category:opsMedicationCategory(p.category),stock:opsStock(p)}:{id:p.id,scope:p.scope,resident:p.resident,category:opsMedicationCategory(p.category),name:p.name,strength:p.strength,unit:p.unit,minimum:p.minimum,dailyUse:p.dailyUse,regimen:p.regimen,note:p.note,lots:p.lots,stock:opsStock(p)}),
+ pharmacyReceipts:(o.pharmacyReceipts||[]).filter(r=>admin||opsResidents(s).some(p=>p.name===r.resident)).slice(-100).map(r=>({id:r.id,resident:r.resident,at:r.at,reason:r.reason,items:r.items,createdAt:r.createdAt,createdBy:r.createdBy?.email})),
  assets:(o.assets||[]).filter(a=>opsAssetVisible(s,a,admin)).map(a=>opsAssetView(s,a,admin)),assetResidents:(admin?(s.residents||[]):opsResidents(s)).map(r=>({name:r.name,active:opsResidents(s).some(x=>x.name===r.name)})),
  prnEvents:(o.stockEvents||[]).filter(e=>e.prn&&visiblePharmacy.some(p=>p.id===e.prn.recipientId)&&visiblePharmacy.some(p=>p.id===e.productId)).map(({cost,store,...e})=>e),
  stockEvents:full?(o.stockEvents||[]).filter(e=>admin||visiblePharmacy.some(p=>p.id===e.productId)).map(e=>{const {cost,store,...rest}=e;return admin?e:rest}):[],
@@ -333,6 +334,44 @@ function opsApply(s,action,d,actor){
   const days=d.days.map((v,i)=>({date:superDateAdd(week,i),breakfast:opsText(v.breakfast,300),lunch:opsText(v.lunch,300),dinner:opsText(v.dinner,300),snacks:opsText(v.snacks,300)}));
   const old=o.menus.find(m=>m.week===week),values={week,days,note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
   if(old){Object.assign(old,values);result=old.id}else o.menus.push({id,...values,...stamp});
+ }else if(action==='pharmacyReceiveBatch'){
+  requireValue(admin||role==='Encargada'||role==='Personal de farmacia','Acceso restringido a farmacia.');
+  const resident=opsRequireText(d.resident,'Selecciona residente.');
+  requireValue(opsResidents(s).some(r=>r.name===resident),'Residente no disponible.');
+  const at=opsAt(d.at),reason=opsRequireText(d.reason,'Indica quién entrega o el motivo de la recepción.',300);
+  requireValue(Array.isArray(d.items)&&d.items.length>=1&&d.items.length<=20,'Registra de 1 a 20 medicamentos por recepción.');
+  // Validate and apply to a private snapshot. No partial receipts or orphan
+  // fichas survive a failed row; the enclosing HTTP write remains revision-checked.
+  const draft={...s,operations:structuredClone(o)},op=draft.operations,items=[];
+  for(const [index,line] of d.items.entries()){
+   try{
+    requireValue(line&&typeof line==='object'&&!Array.isArray(line),'Datos inválidos.');
+    const quantity=opsNumber(line.quantity,'Indica la cantidad realmente recibida.');
+    requireValue(quantity>0,'La cantidad debe ser mayor que cero.');
+    const code=opsText(line.code,100),expiry=opsDate(line.expiry,true);
+    let med;
+    if(line.existingId){
+     med=op.pharmacy.find(p=>p.id===line.existingId);
+     requireValue(med&&!med.archived&&med.scope==='Residente'&&med.resident===resident&&opsMedicationCategory(med.category)==='Medicamento','Selecciona un medicamento activo del residente elegido.');
+    }else{
+     // New fichas use the same clinical validation as individual creation.
+     // Never inherit an indication from another medication or resident.
+     const fields=Object.fromEntries(['name','strength','unit','minimum','dailyUse','note','administrationMode','regimenStatus','dose','route','schedule','indication','source','start','end','frequencyHours','unitsPerDose','firstDoseDate','firstDoseTime'].filter(k=>Object.hasOwn(line,k)).map(k=>[k,line[k]]));
+     const productId=opsApply(draft,'pharmacySave',{...fields,scope:'Residente',resident,category:'Medicamento',requestId:crypto.randomUUID()},actor);
+     med=op.pharmacy.find(p=>p.id===productId);
+    }
+    // Only combine positively identified, matching lots. Unknown lot numbers
+    // remain separate even if their expiration date happens to match.
+    const lot=code&&(med.lots||[]).find(l=>!l.voided&&l.code===code&&l.expiry===expiry);
+    const eventId=opsApply(draft,'stock',{id:med.id,kind:'Entrada sin compra',quantity,at,reason,code,expiry,lotId:lot?.id||'',requestId:crypto.randomUUID()},actor);
+    const event=op.stockEvents.find(e=>e.id===eventId);
+    event.receiptBatchId=id;
+    items.push({productId:med.id,eventId,lotId:event.lotId,name:med.name,strength:med.strength,unit:med.unit,quantity,code,expiry});
+   }catch(e){throw Error('Medicamento '+(index+1)+': '+e.message);}
+  }
+  (op.pharmacyReceipts??=[]).push({id,resident,at,reason,items,...stamp});
+  op.audit.push({id:crypto.randomUUID(),requestId,action,result:id,actor,at:stamp.createdAt});
+  s.operations=op;return id;
  }else if(action==='pharmacySave'){
   const old=d.id?find(o.pharmacy,d.id):null;
   requireValue(!old||!old.archived&&opsVisiblePharmacy(s,old,admin),'Ficha no disponible.');
