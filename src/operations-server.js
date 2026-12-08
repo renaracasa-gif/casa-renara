@@ -207,7 +207,7 @@ function opsView(s,role,actor={role},week,indicatorMonth){
  });
  return {role,team,requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p,actor)):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
  pharmacy:visiblePharmacy.map(p=>admin?{...p,category:opsMedicationCategory(p.category),stock:opsStock(p)}:{id:p.id,scope:p.scope,resident:p.resident,category:opsMedicationCategory(p.category),name:p.name,strength:p.strength,unit:p.unit,minimum:p.minimum,dailyUse:p.dailyUse,regimen:p.regimen,note:p.note,lots:p.lots,stock:opsStock(p)}),
- pharmacyReceipts:(o.pharmacyReceipts||[]).filter(r=>admin||opsResidents(s).some(p=>p.name===r.resident)).slice(-100).map(r=>({id:r.id,resident:r.resident,at:r.at,reason:r.reason,items:r.items,createdAt:r.createdAt,createdBy:r.createdBy?.email})),
+ pharmacyReceipts:(o.pharmacyReceipts||[]).filter(r=>admin||r.scope==='General'||opsResidents(s).some(p=>p.name===r.resident)).slice(-100).map(r=>({id:r.id,scope:r.scope||'Residente',resident:r.resident,at:r.at,reason:r.reason,items:r.items,createdAt:r.createdAt,createdBy:r.createdBy?.email})),
  assets:(o.assets||[]).filter(a=>opsAssetVisible(s,a,admin)).map(a=>opsAssetView(s,a,admin)),assetResidents:(admin?(s.residents||[]):opsResidents(s)).map(r=>({name:r.name,active:opsResidents(s).some(x=>x.name===r.name)})),
  prnEvents:(o.stockEvents||[]).filter(e=>e.prn&&visiblePharmacy.some(p=>p.id===e.prn.recipientId)&&visiblePharmacy.some(p=>p.id===e.productId)).map(({cost,store,...e})=>e),
  stockEvents:full?(o.stockEvents||[]).filter(e=>admin||visiblePharmacy.some(p=>p.id===e.productId)).map(e=>{const {cost,store,...rest}=e;return admin?e:rest}):[],
@@ -336,8 +336,9 @@ function opsApply(s,action,d,actor){
   if(old){Object.assign(old,values);result=old.id}else o.menus.push({id,...values,...stamp});
  }else if(action==='pharmacyReceiveBatch'){
   requireValue(admin||role==='Encargada'||role==='Personal de farmacia','Acceso restringido a farmacia.');
-  const resident=opsRequireText(d.resident,'Selecciona residente.');
-  requireValue(opsResidents(s).some(r=>r.name===resident),'Residente no disponible.');
+  const scope=d.scope??'Residente';requireValue(['General','Residente'].includes(scope),'Selecciona inventario.');
+  const resident=scope==='Residente'?opsRequireText(d.resident,'Selecciona residente.'):'';
+  requireValue(scope==='General'||opsResidents(s).some(r=>r.name===resident),'Residente no disponible.');
   const at=opsAt(d.at),reason=opsRequireText(d.reason,'Indica quién entrega o el motivo de la recepción.',300);
   requireValue(Array.isArray(d.items)&&d.items.length>=1&&d.items.length<=20,'Registra de 1 a 20 medicamentos por recepción.');
   // Validate and apply to a private snapshot. No partial receipts or orphan
@@ -346,20 +347,24 @@ function opsApply(s,action,d,actor){
   for(const [index,line] of d.items.entries()){
    try{
     requireValue(line&&typeof line==='object'&&!Array.isArray(line),'Datos inválidos.');
-    const quantity=opsNumber(line.quantity,'Indica la cantidad realmente recibida.');
-    requireValue(quantity>0,'La cantidad debe ser mayor que cero.');
+    // As in the original Añadir ficha workflow, a new item can be registered
+    // without an initial stock movement. Existing items must receive a real entry.
+    const quantity=opsNumber(line.quantity,'Indica la cantidad realmente recibida.',{optional:!line.existingId});
+    requireValue(quantity===null||quantity>0,'La cantidad debe ser mayor que cero.');
     const code=opsText(line.code,100),expiry=opsDate(line.expiry,true);
+    requireValue(quantity!==null||!code&&!expiry,'Indica la cantidad recibida para registrar el lote o la caducidad.');
     let med;
     if(line.existingId){
      med=op.pharmacy.find(p=>p.id===line.existingId);
-     requireValue(med&&!med.archived&&med.scope==='Residente'&&med.resident===resident&&opsMedicationCategory(med.category)==='Medicamento','Selecciona un medicamento activo del residente elegido.');
+     requireValue(med&&!med.archived&&med.scope===scope&&(scope==='General'||med.resident===resident)&&opsMedicationCategories.includes(opsMedicationCategory(med.category)),'Selecciona un medicamento o insumo activo del inventario elegido.');
     }else{
      // New fichas use the same clinical validation as individual creation.
      // Never inherit an indication from another medication or resident.
      const fields=Object.fromEntries(['name','strength','unit','minimum','dailyUse','note','administrationMode','regimenStatus','dose','route','schedule','indication','source','start','end','frequencyHours','unitsPerDose','firstDoseDate','firstDoseTime'].filter(k=>Object.hasOwn(line,k)).map(k=>[k,line[k]]));
-     const productId=opsApply(draft,'pharmacySave',{...fields,scope:'Residente',resident,category:'Medicamento',requestId:crypto.randomUUID()},actor);
+     const productId=opsApply(draft,'pharmacySave',{...fields,scope,resident,category:line.category??'Medicamento',requestId:crypto.randomUUID()},actor);
      med=op.pharmacy.find(p=>p.id===productId);
     }
+    if(quantity===null)continue;
     // Only combine positively identified, matching lots. Unknown lot numbers
     // remain separate even if their expiration date happens to match.
     const lot=code&&(med.lots||[]).find(l=>!l.voided&&l.code===code&&l.expiry===expiry);
@@ -369,7 +374,7 @@ function opsApply(s,action,d,actor){
     items.push({productId:med.id,eventId,lotId:event.lotId,name:med.name,strength:med.strength,unit:med.unit,quantity,code,expiry});
    }catch(e){throw Error('Medicamento '+(index+1)+': '+e.message);}
   }
-  (op.pharmacyReceipts??=[]).push({id,resident,at,reason,items,...stamp});
+  if(items.length)(op.pharmacyReceipts??=[]).push({id,scope,resident,at,reason,items,...stamp});
   op.audit.push({id:crypto.randomUUID(),requestId,action,result:id,actor,at:stamp.createdAt});
   s.operations=op;return id;
  }else if(action==='pharmacySave'){

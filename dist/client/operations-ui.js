@@ -225,47 +225,54 @@ function mount(root,initial){
  (admin()?'<div class="ops-wide ops-fields" data-cost>'+numberField('Costo total de la entrada (opcional)','cost','',false)+textField('Proveedor o tienda','store','','text',false)+'</div>':'')+
  message(prn?'Registra la cantidad y fecha/hora de un consumo ya realizado y verificado, o un movimiento real de existencias. El registro no autoriza administrar un medicamento. No hay descuento automático por horario.':'El conteo físico registra la cantidad real del lote y reconcilia su estimación. Elige Consumo de medicamento únicamente si corresponde a consumo efectivamente verificado; se conciliará con lo programado para no restarlo dos veces. Otra salida se descuenta por separado. No se registra ningún pago ni se confirma una dosis automáticamente.'),d=>save('stock',{...d,id}),f=>{
   const sync=()=>{const entry=f.kind.value.startsWith('Entrada'),lot=p.lots.find(l=>l.id===f.lotId.value);if(f.use){f.use.disabled=f.kind.value!=='Salida';f.use.closest('label').hidden=f.use.disabled;}f.lotId.required=!entry;f.code.disabled=!entry;f.expiry.disabled=!entry;if(entry&&lot){f.code.value=lot.code||'';f.expiry.value=lot.expiry?fmt(lot.expiry):'';f.code.readOnly=true;f.expiry.readOnly=true}else{f.code.readOnly=false;f.expiry.readOnly=false}const cost=f.querySelector('[data-cost]');if(cost){cost.hidden=f.kind.value!=='Entrada por compra';cost.querySelectorAll('input').forEach(i=>i.disabled=cost.hidden)}f.quantity.min=f.kind.value==='Conteo físico'?'0':'0.000001'};f.kind.onchange=sync;f.lotId.onchange=sync;sync()})}
- function pharmacyBatchForm(){
+ function pharmacyNewForm(){
   const requestId=crypto.randomUUID(),prefixes=[];
   let serial=0;
-  const keys=['existingId','name','strength','unit','minimum','dailyUse','note','administrationMode','regimenStatus','dose','route','schedule','indication','source','start','end','frequencyHours','unitsPerDose','firstDoseDate','firstDoseTime','quantity','code','expiry'];
-  const eligible=resident=>cur().pharmacy.filter(p=>!p.archived&&p.scope==='Residente'&&p.resident===resident&&p.category==='Medicamento');
-  dialog('Recepción de varios medicamentos',
-   message('Selecciona al residente una sola vez. Añade cada medicamento recibido, su cantidad real y su lote. Si ya está registrado, selecciona su ficha: únicamente se sumarán existencias.')+
-   select('Residente propietario','resident',[['','Selecciona residente'],...cur().residents.map(r=>r.name)],ctl.resident||'')+atFields()+textArea('Quién entrega / motivo de recepción','reason','Recepción de medicamentos',true)+
+  const keys=['existingId','category','name','strength','unit','minimum','dailyUse','note','administrationMode','regimenStatus','dose','route','schedule','indication','source','start','end','frequencyHours','unitsPerDose','firstDoseDate','firstDoseTime','quantity','code','expiry'];
+  const eligible=(scope,resident)=>cur().pharmacy.filter(p=>!p.archived&&p.scope===scope&&(scope==='General'||p.resident===resident)&&phTypes.includes(p.category));
+  dialog('Nueva ficha de farmacia',
+   select('Inventario','scope',['General','Residente'],ctl.scope||'General')+select('Residente propietario','resident',[['','Selecciona residente'],...cur().residents.map(r=>r.name)],ctl.resident||'')+
+   message('Puedes guardar una sola ficha o añadir más medicamentos del mismo inventario. Si ya está registrado, selecciona su ficha para sumar las existencias recibidas.')+
    '<div class="ops-wide" data-batch-list></div><div class="ops-wide ops-row"><button type="button" class="primary" data-add-med>+ Añadir otro medicamento</button><span class="ops-muted" data-batch-count></span></div>'+
-   message('Guardar registra todas las entradas juntas, sin cargo a contabilidad. Los medicamentos conservan sus existencias, caducidades e indicaciones individuales. No se confirma ninguna toma ni se prescribe un tratamiento.'),
+   '<div class="ops-wide ops-fields" data-receipt-meta>'+atFields()+textArea('Quién entrega / motivo de recepción','reason','Recepción de medicamentos',true)+'</div>'+
+   message('Las nuevas fichas pueden guardarse sin existencias iniciales. Si registras cantidades recibidas, se suman sin cargo a contabilidad. Cada medicamento conserva sus lotes e indicaciones individuales.'),
    async d=>{
     const items=prefixes.map(prefix=>Object.fromEntries(keys.filter(k=>Object.hasOwn(d,prefix+k)).map(k=>[k,d[prefix+k]])));
-    await save('pharmacyReceiveBatch',{resident:d.resident,at:d.at,reason:d.reason,items},[],requestId);
-    ctl.scope='Residente';ctl.resident=d.resident;ctl.search='';
-    ctl.pharmacyNotice=items.length+' medicamento(s) recibidos y guardados en el inventario de '+d.resident+'.';
+    await save('pharmacyReceiveBatch',{scope:d.scope,resident:d.resident||'',at:d.at,reason:d.reason,items},[],requestId);
+    ctl.scope=d.scope;ctl.resident=d.scope==='Residente'?d.resident:'';ctl.search='';
+    ctl.pharmacyNotice=items.length+' ficha(s) guardadas en '+(d.scope==='Residente'?'el inventario de '+d.resident:'el inventario de Renara')+'.';
    },f=>{
     const list=f.querySelector('[data-batch-list]'),add=f.querySelector('[data-add-med]'),count=f.querySelector('[data-batch-count]');
-    f.querySelector('[type=submit]').textContent='Guardar todos';
     const refreshCount=()=>{
      [...list.children].forEach((row,index)=>{row.querySelector('[data-med-title]').textContent='Medicamento '+(index+1);row.querySelector('[data-remove-med]').disabled=prefixes.length===1});
      count.textContent=prefixes.length+' de 20';add.disabled=prefixes.length>=20;
+     f.querySelector('[type=submit]').textContent=prefixes.length===1?'Guardar':'Guardar todos';
     };
     const refreshRow=(row,updateOptions=false)=>{
      const prefix=row.dataset.batchRow,field=k=>row.querySelector('[name="'+prefix+k+'"]'),choice=field('existingId');
      if(updateOptions){
-      const selected=choice.value,options=eligible(f.resident.value);
-      choice.innerHTML='<option value="">Nuevo medicamento</option>'+options.map(p=>'<option value="'+E(p.id)+'">'+E(p.name+(p.strength?' · '+p.strength:'')+' · '+p.unit)+'</option>').join('');
+      const selected=choice.value,options=eligible(f.scope.value,f.resident.value);
+      choice.innerHTML='<option value="">Nuevo medicamento o insumo</option>'+options.map(p=>'<option value="'+E(p.id)+'">'+E(p.name+(p.strength?' · '+p.strength:'')+' · '+p.unit)+'</option>').join('');
       choice.value=options.some(p=>p.id===selected)?selected:'';
      }
-     const p=eligible(f.resident.value).find(p=>p.id===choice.value),newFields=row.querySelector('[data-new-med]'),info=row.querySelector('[data-existing-info]');
+     const p=eligible(f.scope.value,f.resident.value).find(p=>p.id===choice.value),newFields=row.querySelector('[data-new-med]'),info=row.querySelector('[data-existing-info]');
      newFields.hidden=!!p;newFields.querySelectorAll('input,select,textarea').forEach(el=>el.disabled=!!p);
      info.hidden=!p;info.textContent=p?'Ficha existente: '+p.name+' · '+(p.strength||'Sin presentación registrada')+' · '+num(p.stock?.available)+' '+p.unit+' disponibles. Se conserva la indicación actual.':'';
-     row.querySelector('[data-qty-label]').firstChild.nodeValue='Cantidad recibida en '+(p?.unit||field('unit').value||'la unidad de existencias');
+     field('quantity').required=!!p;
+     row.querySelector('[data-qty-label]').firstChild.nodeValue='Cantidad recibida en '+(p?.unit||field('unit').value||'la unidad de existencias')+(p?'':' (opcional)');
      if(p)return;
-     const prn=field('administrationMode').value==='PRN',scheduled=!prn&&!!field('frequencyHours').value;
-     field('dailyUse').disabled=prn||scheduled;field('dailyUse').closest('label').hidden=prn||scheduled;
-     field('frequencyHours').disabled=prn;field('frequencyHours').closest('label').hidden=prn;
+     const reg=row.querySelector('[data-batch-regimen]'),med=f.scope.value==='Residente'&&field('category').value==='Medicamento';
+     reg.hidden=!med;reg.querySelectorAll('input,select,textarea').forEach(el=>el.disabled=!med);
+     const prn=med&&field('administrationMode').value==='PRN',scheduled=med&&!prn&&!!field('frequencyHours').value;
+     field('dailyUse').disabled=prn;field('dailyUse').closest('label').hidden=prn;field('dailyUse').readOnly=scheduled;
+     field('frequencyHours').disabled=!med||prn;field('frequencyHours').closest('label').hidden=prn;
      for(const k of ['unitsPerDose','firstDoseDate','firstDoseTime']){const el=field(k);el.disabled=!scheduled;el.required=scheduled;el.closest('label').hidden=!scheduled}
      field('unitsPerDose').min='0.000001';
+     const preview=row.querySelector('[data-batch-daily-preview]');
+     if(scheduled){const per=Number(field('unitsPerDose').value),hours=Number(field('frequencyHours').value);field('dailyUse').value=per>0?Math.round(per*24/hours*1e6)/1e6:'';preview.textContent=per>0?'Consumo diario promedio: '+num(Number(field('dailyUse').value))+' '+(field('unit').value||'unidades')+'.':'Indica cantidad por toma y hora inicial.';}
+     else preview.textContent=prn?'Sin descuento automático por horario.':'Sin descuento automático por horario; puedes indicar consumo diario orientativo.';
      field('schedule').closest('label').firstChild.nodeValue=prn?'Instrucciones y límites prescritos':'Horario / instrucciones prescritas';
-     const confirmed=field('regimenStatus').value==='Vigente';
+     const confirmed=med&&field('regimenStatus').value==='Vigente';
      for(const k of ['dose','route','source','indication','schedule'])field(k).required=confirmed&&(k==='schedule'?!prn&&!scheduled:k==='route'?prn:true);
     };
     const append=()=>{
@@ -274,31 +281,32 @@ function mount(root,initial){
      const n=k=>prefix+k;
      const row=document.createElement('section');row.dataset.batchRow=prefix;row.className='ops-card';
      row.innerHTML='<div class="ops-row"><h3 data-med-title>Medicamento</h3><button type="button" data-remove-med>Quitar</button></div><div class="ops-fields">'+
-      '<div class="ops-wide">'+select('Medicamento del residente',n('existingId'),[['','Nuevo medicamento']],'',false)+'</div><p class="ops-wide ops-note" data-existing-info hidden></p>'+
-      '<div class="ops-wide ops-fields" data-new-med>'+textField('Nombre',n('name'))+textField('Concentración / presentación',n('strength'),'','text',false)+textField('Unidad de existencias (tabletas, ml, piezas…)',n('unit'))+numberField('Mínimo para aviso',n('minimum'),0)+
-      '<details class="ops-wide ops-note"><summary>Indicación clínica documentada (opcional)</summary>'+message('Si aún no se ha confirmado el tratamiento, conserva el estado Por confirmar. Captura solamente lo indicado por el profesional.')+'<div class="ops-fields">'+
+      '<div class="ops-wide">'+select('Medicamento o insumo',n('existingId'),[['','Nuevo medicamento o insumo']],'',false)+'</div><p class="ops-wide ops-note" data-existing-info hidden></p>'+
+      '<div class="ops-wide ops-fields" data-new-med>'+select('Categoría',n('category'),phTypes,phTypes[0])+textField('Nombre del producto',n('name'))+textField('Concentración o presentación',n('strength'),'','text',false)+textField('Unidad de existencias (tabletas, ml, piezas…)',n('unit'))+numberField('Mínimo para aviso de reposición',n('minimum'),0)+numberField('Uso diario promedio (en unidad de inventario)',n('dailyUse'),'',false)+
+      '<details class="ops-wide ops-note" data-batch-regimen open><summary>Indicación clínica documentada (opcional)</summary>'+message('Si aún no se ha confirmado el tratamiento, conserva el estado Por confirmar. Captura solamente lo indicado por el profesional.')+'<div class="ops-fields">'+
       select('Estado',n('regimenStatus'),['Por confirmar','Vigente','Suspendido','Finalizado'],'Por confirmar')+select('Modalidad',n('administrationMode'),[['Regular','Regular / programada'],['PRN','Por razón necesaria (PRN)']],'Regular')+
       textField('Dosis prescrita',n('dose'),'','text',false)+textField('Vía prescrita',n('route'),'','text',false)+textArea('Horario / instrucciones prescritas',n('schedule'))+textArea('Motivo de indicación',n('indication'))+textField('Profesional / fuente de indicación',n('source'),'','text',false)+
-      dateField('Inicio del tratamiento',n('start'),'',false)+dateField('Fin del tratamiento',n('end'),'',false)+numberField('Uso diario promedio documentado',n('dailyUse'),'',false)+
+      dateField('Inicio del tratamiento',n('start'),'',false)+dateField('Fin del tratamiento',n('end'),'',false)+
       select('Frecuencia programada',n('frequencyHours'),[['','Sin horario fijo / manual'],...[4,6,8,12,24,48].map(h=>[String(h),'Cada '+h+' horas'])],'',false)+numberField('Unidades por toma (ej. 0.25, 0.50)',n('unitsPerDose'),'',false)+dateField('Fecha de primera toma programada',n('firstDoseDate'),dateNow(),false)+textField('Hora de primera toma',n('firstDoseTime'),'','time',false)+
-      '</div></details>'+textArea('Observaciones de la ficha',n('note'))+'</div>'+
-      '<label data-qty-label>Cantidad recibida<input name="'+n('quantity')+'" type="number" min="0.000001" step="any" required></label>'+textField('Lote (si consta)',n('code'),'','text',false)+dateField('Caducidad (si consta)',n('expiry'),'',false)+'</div>';
+      '</div><p class="ops-muted" data-batch-daily-preview></p></details>'+textArea('Observaciones de la ficha',n('note'))+'</div>'+
+      '<label data-qty-label>Cantidad recibida<input name="'+n('quantity')+'" type="number" min="0.000001" step="any"></label>'+textField('Lote (si consta)',n('code'),'','text',false)+dateField('Caducidad (si consta)',n('expiry'),'',false)+'</div>';
      list.append(row);
      const field=k=>row.querySelector('[name="'+n(k)+'"]');
      row.querySelector('[data-remove-med]').onclick=()=>{if(ctl.busy||prefixes.length===1)return;prefixes.splice(prefixes.indexOf(prefix),1);row.remove();refreshCount()};
-     for(const k of ['existingId','regimenStatus','administrationMode','frequencyHours'])field(k).onchange=()=>refreshRow(row);
-     field('unit').oninput=()=>refreshRow(row);
+     for(const k of ['existingId','category','regimenStatus','administrationMode','frequencyHours'])field(k).onchange=()=>refreshRow(row);
+     field('unit').oninput=()=>refreshRow(row);field('unitsPerDose').oninput=()=>refreshRow(row);
      refreshRow(row,true);refreshCount();
      if(prefixes.length>1)row.scrollIntoView({block:'nearest',behavior:'smooth'});
     };
-    f.resident.onchange=()=>[...list.children].forEach(row=>refreshRow(row,true));
+    const syncInventory=()=>{const resident=f.scope.value==='Residente';f.resident.disabled=!resident;f.resident.required=resident;f.resident.closest('label').hidden=!resident;[...list.children].forEach(row=>refreshRow(row,true));};
+    f.scope.onchange=syncInventory;f.resident.onchange=syncInventory;syncInventory();
     add.onclick=append;append();
    });
  }
  function pharmacyReceiptsView(){
-  const receipts=(cur().pharmacyReceipts||[]).filter(r=>!ctl.resident||r.resident===ctl.resident).slice().reverse().slice(0,20);
+  const receipts=(cur().pharmacyReceipts||[]).filter(r=>(r.scope||'Residente')===ctl.scope&&(ctl.scope==='General'||!ctl.resident||r.resident===ctl.resident)).slice().reverse().slice(0,20);
   if(!receipts.length)return '';
-  return section('Recepciones de medicamentos',receipts.map(r=>'<details class="ops-item"><summary>'+E(r.resident+' · '+fmt(r.at)+' · '+r.items.length+' medicamento(s)')+'</summary><p>'+E(r.reason)+'</p>'+
+  return section('Recepciones de medicamentos',receipts.map(r=>'<details class="ops-item"><summary>'+E((r.scope==='General'?'Renara':r.resident)+' · '+fmt(r.at)+' · '+r.items.length+' producto(s)')+'</summary><p>'+E(r.reason)+'</p>'+
    table(['Medicamento','Cantidad recibida','Lote','Caducidad'],r.items.map(i=>[E(i.name+(i.strength?' · '+i.strength:'')),E(num(i.quantity)+' '+i.unit),E(i.code||'Sin número'),E(fmt(i.expiry))]))+
    '<p class="ops-muted">Registrado por '+E(r.createdBy||'')+'</p></details>').join(''));
  }
@@ -308,7 +316,7 @@ function mount(root,initial){
   return section('Farmacia e insumos',nav+(!manager()?message('Puedes consultar y actualizar las fichas, registrar entradas sin compra, salidas y conteos físicos, y enviar avisos de reposición. Solo Administración registra compras y costos.'):'')+message('Inventario independiente de la despensa. El stock institucional y el de cada residente se mantienen separados. Las fechas de agotamiento son estimaciones basadas en el uso diario registrado, no instrucciones clínicas.')+
    '<div class="ops-grid">'+card('Productos activos',all.length)+card('Requieren revisión',all.filter(p=>p.stock.status!=='Disponible').length)+card('Con lotes próximos a vencer',all.filter(p=>p.stock.expiring>0||p.stock.expired>0).length)+'</div>'+
    (resident?select('Residente','opsResident',[['','Todos los residentes'],...cur().residents.map(r=>r.name)],ctl.resident,false):'')+
-   '<div class="ops-search">'+textField('Buscar producto o residente','opsSearch',ctl.search,'text',false)+'</div>'+ (pharmacyEditor()?actions(button('Recibir varios medicamentos','phBatch','',true),button('Añadir ficha individual','newPh')):'')+
+   '<div class="ops-search">'+textField('Buscar producto o residente','opsSearch',ctl.search,'text',false)+'</div>'+ (pharmacyEditor()?actions(button('Añadir ficha','newPh','',true)):'')+
    (ctl.pharmacyNotice?message(ctl.pharmacyNotice):'')+
    '<div class="ops-list">'+(rows.length?rows.map(p=>{
     const r=p.regimen,st=p.stock,prn=r?.administrationMode==='PRN',automatic=!prn&&!!r?.inventorySchedule,projected=st.estimatedAvailable!=null;return '<article class="ops-item"><div class="ops-row"><strong>'+E(phName(p))+'</strong>'+status(st.status)+'</div><p class="ops-muted">'+E(p.category+' · '+(p.scope==='General'?'Propiedad de Renara':'Propiedad del residente'))+'</p>'+
@@ -321,7 +329,7 @@ function mount(root,initial){
     table(['Lote','Cantidad registrada','Caducidad'],p.lots.map(l=>[E(l.code||'Sin número')+(st.reviewLots?.includes(l.id)?'<br><span class="ops-warn">Requiere conteo</span>':''),E(num(l.quantity)+' '+p.unit),E(fmt(l.expiry))]))+
     actions(button('Solicitar reposición','phRequest',p.id,true),button('Notificar bajo','phLow',p.id),...(pharmacyEditor()&&prn&&r.status==='Vigente'?[button('Registrar toma PRN','phPrn',p.id,true)]:[]),...(pharmacyEditor()?[button('Actualizar existencias','phStock',p.id)]:[]),...(pharmacyEditor()?[button('Editar ficha','phEdit',p.id)]:[]),...(admin()&&p.lots.every(l=>l.quantity===0)?[button('Archivar','phArchive',p.id)]:[]))+'</article>';
    }).join(''):'<p class="ops-muted">No hay fichas en este inventario. '+(pharmacyEditor()?'Agrega únicamente productos y tratamientos confirmados.':'Solicita a la encargada que capture los datos.')+'</p>')+'</div>')+
-   (resident?pharmacyReceiptsView():'')+
+   pharmacyReceiptsView()+
    (manager()?section('Historial de existencias',table(['Fecha','Producto','Movimiento','Cantidad','Motivo',...(admin()?['Costo','Proveedor']:[])],cur().stockEvents.filter(e=>all.some(p=>p.id===e.productId)).slice().reverse().slice(0,80).map(e=>[E(fmt(e.at)),E(phName(findPh(e.productId))),E(e.kind+(e.kind==='Salida'&&e.use?' · '+e.use:'')),E(num(e.delta)),E(e.reason||''),...(admin()?[money(e.cost),E(e.store||'')]:[])]))):'');
  }
  const assetPersonal=()=>ctl.assetScope==='Residente';
@@ -517,7 +525,7 @@ function mount(root,initial){
  }
  root.addEventListener('toggle',e=>{const details=e.target;if(!details.open||!details.classList.contains('ops-asset-photos'))return;for(const img of details.querySelectorAll('img[data-evidence-src]')){img.src=img.dataset.evidenceSrc;img.removeAttribute('data-evidence-src')}},true);
  root.onclick=async e=>{const b=e.target.closest('[data-op]');if(!b||!root.contains(b))return;const cmd=b.dataset.op,id=b.dataset.value;try{
-  if(cmd==='view'){ctl.view=id;render()}else if(cmd==='refresh')await data();else if(cmd==='request')reqForm(id);else if(cmd==='decision')decisionForm(id);else if(cmd==='requestCancel')cancelRequest(id);else if(cmd==='pantryReceipt'&&admin())receiptForm(id);else if(cmd==='buildList')createList();else if(cmd==='menuPrev'||cmd==='menuNext'){ctl.week=dateAdd(ctl.week,cmd==='menuPrev'?-7:7);render()}else if(cmd==='menuEdit')menuForm();else if(cmd==='foodGenerate')await foodGenerate();else if(cmd==='foodSaveLists'||cmd==='foodSaveMenu')await foodPersist(cmd);else if(cmd==='scope'){ctl.scope=id;ctl.resident='';ctl.search='';render()}else if(cmd==='phBatch'&&pharmacyEditor())pharmacyBatchForm();else if(cmd==='newPh'||cmd==='phEdit')pharmacyForm(id);else if(cmd==='phPrn'&&pharmacyEditor())prnForm(id);else if(cmd==='phReplacement'&&pharmacyEditor())replacementForm(id);else if(cmd==='phStock'&&pharmacyEditor())stockForm(id);else if(cmd==='phRequest'||cmd==='phLow')reqForm(cmd==='phRequest'?'Solicitud':'Por agotarse',id);else if(cmd==='phArchive')dialog('Archivar ficha',textArea('Motivo','reason','',true),d=>save('archivePharmacy',{...d,id}));else if(cmd==='pantryOpen'&&manager()){ctl.view='Inventario';ctl.assetScope='Despensa';render()}else if((cmd==='pantryAdd'||cmd==='pantryEdit')&&manager())pantryForm(id);else if(cmd==='pantryNotify'&&manager())pantryNotify(id);else if((cmd==='pantryArchive'||cmd==='pantryRestore')&&manager())pantryArchiveForm(id,cmd==='pantryRestore');else if(cmd==='assetScope'&&(id!=='Despensa'||manager())){ctl.assetScope=id;ctl.assetResident='';ctl.assetCategory='';ctl.assetCondition='';ctl.assetSearch='';ctl.assetArchived='Activos';render()}else if(cmd==='assetAdd'||cmd==='assetEdit')assetForm(id);else if(admin()&&(cmd==='assetArchive'||cmd==='assetRestore'))dialog(cmd==='assetArchive'?'Dar de baja equipo':'Reactivar equipo',message(cmd==='assetArchive'?'El bien dejará de aparecer en el inventario activo. Su historial se conservará; no se modifica la contabilidad.':'La ficha volverá al inventario activo, conservando su historial.')+textArea('Motivo','reason','',true),d=>save(cmd,{...d,id}));else if(cmd==='accessAdd'||cmd==='accessEdit')accessForm(id);
+  if(cmd==='view'){ctl.view=id;render()}else if(cmd==='refresh')await data();else if(cmd==='request')reqForm(id);else if(cmd==='decision')decisionForm(id);else if(cmd==='requestCancel')cancelRequest(id);else if(cmd==='pantryReceipt'&&admin())receiptForm(id);else if(cmd==='buildList')createList();else if(cmd==='menuPrev'||cmd==='menuNext'){ctl.week=dateAdd(ctl.week,cmd==='menuPrev'?-7:7);render()}else if(cmd==='menuEdit')menuForm();else if(cmd==='foodGenerate')await foodGenerate();else if(cmd==='foodSaveLists'||cmd==='foodSaveMenu')await foodPersist(cmd);else if(cmd==='scope'){ctl.scope=id;ctl.resident='';ctl.search='';render()}else if(cmd==='newPh'&&pharmacyEditor())pharmacyNewForm();else if(cmd==='phEdit'&&pharmacyEditor())pharmacyForm(id);else if(cmd==='phPrn'&&pharmacyEditor())prnForm(id);else if(cmd==='phReplacement'&&pharmacyEditor())replacementForm(id);else if(cmd==='phStock'&&pharmacyEditor())stockForm(id);else if(cmd==='phRequest'||cmd==='phLow')reqForm(cmd==='phRequest'?'Solicitud':'Por agotarse',id);else if(cmd==='phArchive')dialog('Archivar ficha',textArea('Motivo','reason','',true),d=>save('archivePharmacy',{...d,id}));else if(cmd==='pantryOpen'&&manager()){ctl.view='Inventario';ctl.assetScope='Despensa';render()}else if((cmd==='pantryAdd'||cmd==='pantryEdit')&&manager())pantryForm(id);else if(cmd==='pantryNotify'&&manager())pantryNotify(id);else if((cmd==='pantryArchive'||cmd==='pantryRestore')&&manager())pantryArchiveForm(id,cmd==='pantryRestore');else if(cmd==='assetScope'&&(id!=='Despensa'||manager())){ctl.assetScope=id;ctl.assetResident='';ctl.assetCategory='';ctl.assetCondition='';ctl.assetSearch='';ctl.assetArchived='Activos';render()}else if(cmd==='assetAdd'||cmd==='assetEdit')assetForm(id);else if(admin()&&(cmd==='assetArchive'||cmd==='assetRestore'))dialog(cmd==='assetArchive'?'Dar de baja equipo':'Reactivar equipo',message(cmd==='assetArchive'?'El bien dejará de aparecer en el inventario activo. Su historial se conservará; no se modifica la contabilidad.':'La ficha volverá al inventario activo, conservando su historial.')+textArea('Motivo','reason','',true),d=>save(cmd,{...d,id}));else if(cmd==='accessAdd'||cmd==='accessEdit')accessForm(id);
   else if(cmd==='teamTab'){ctl.teamTab=id;ctl.teamFilter='';render()}
   else if(['teamPrev','teamNext','teamToday'].includes(cmd)){ctl.teamWeek=cmd==='teamToday'?monday(dateNow()):dateAdd(ctl.teamWeek,cmd==='teamPrev'?-7:7);await data()}
   else if(cmd==='teamActivity'||cmd==='teamActivityDay')teamActivityForm(cmd==='teamActivity'?id:'',cmd==='teamActivityDay'?id:'')

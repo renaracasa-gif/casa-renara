@@ -42,3 +42,25 @@ const newLot=await save(manager,'pharmacyReceiveBatch',{resident:'Residente A',a
 const teamView=(await (await call(team,'/api/ops/state')).json()).state;assert.equal(teamView.pharmacyReceipts.length,0);assert.equal(teamView.pharmacy.length,0);
 const careView=(await (await call(care,'/api/ops/state')).json()).state;assert.equal(careView.pharmacyReceipts.length,2);assert.equal(careView.pharmacyReceipts[0].items.length,5);
 console.log('PASS medication receipt batch: five products, existing and new fichas, exact individual lots, clinical safeguards, fractional inventory, grouped audit, atomic rejection, roles and idempotent retry; no ledger mutation');
+
+// The unified Añadir ficha form must also preserve the old standalone creation
+// flow: institutional medications/insumos, optional stock, and no resident.
+const generalBefore=JSON.parse(row.body);
+const general=await save(care,'pharmacyReceiveBatch',{scope:'General',resident:'',at,reason:'Recepción general ficticia',items:[
+ {name:'Material institucional',category:'Insumos de enfermería',unit:'piezas',minimum:2},
+ {name:'Medicamento institucional',category:'Medicamento',unit:'tabletas',minimum:1,quantity:5,code:'GENERAL',expiry}
+]});
+assert.equal(general.status,200,await general.clone().text());
+let afterGeneral=JSON.parse(row.body);
+const material=afterGeneral.operations.pharmacy.find(p=>p.name==='Material institucional');assert.equal(material.scope,'General');assert.equal(material.resident,'');assert.equal(material.category,'Insumos de enfermería');assert.equal(material.lots.length,0);assert.equal(material.regimen,null);
+const inst=afterGeneral.operations.pharmacy.find(p=>p.name==='Medicamento institucional');assert.equal(inst.lots[0].quantity,5);assert.equal(inst.regimen,null);
+assert.equal(afterGeneral.operations.stockEvents.length,generalBefore.operations.stockEvents.length+1);
+assert.equal(afterGeneral.operations.pharmacyReceipts.at(-1).scope,'General');assert.equal(afterGeneral.operations.pharmacyReceipts.at(-1).items.length,1);
+assert.equal((await general.json()).state.pharmacyReceipts.at(-1).scope,'General');
+const single=await save(manager,'pharmacyReceiveBatch',{scope:'Residente',resident:'Residente A',at,reason:'Registro nuevo',items:[{name:'Ficha sin stock',category:'Medicamento',unit:'tabletas',minimum:0,quantity:''}]});
+assert.equal(single.status,200);const afterSingle=JSON.parse(row.body);assert.equal(afterSingle.operations.pharmacy.find(p=>p.name==='Ficha sin stock').lots.length,0);assert.equal(afterSingle.operations.pharmacyReceipts.length,afterGeneral.operations.pharmacyReceipts.length);
+const noPartial=row.body;
+assert.equal((await save(care,'pharmacyReceiveBatch',{scope:'General',at,reason:'Inválido',items:[{existingId,quantity:3}]})).status,400);assert.equal(row.body,noPartial);
+assert.equal((await save(care,'pharmacyReceiveBatch',{scope:'General',at,reason:'Inválido',items:[{existingId:inst.id}]})).status,400);assert.equal(row.body,noPartial);
+assert.equal((await save(care,'pharmacyReceiveBatch',{scope:'General',at,reason:'Inválido',items:[{name:'Lote sin cantidad',unit:'piezas',quantity:'',code:'L1'}]})).status,400);assert.equal(row.body,noPartial);
+console.log('PASS unified Añadir ficha: General and resident inventories, single or batch registration, new fichas without stock, actual receipt history only, ownership checks');
