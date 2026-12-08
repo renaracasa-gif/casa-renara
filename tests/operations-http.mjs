@@ -248,6 +248,10 @@ const additional=await postPhotos(owner,{...office,id:officeId,quantity:4});asse
 const fisioResult=await postPhotos('care@example.test',fisio);assert.equal(fisioResult.status,200);const fis=await fisioResult.json(),fa=fis.state.assets.find(x=>x.id===fis.id);
 assert.equal(fa.photos.length,1);assert(!('by' in fa.photos[0]));assert(!('cost' in fa));const fisUrl=photoBase+'/'+fa.id+'/'+fa.photos[0].id;
 assert.equal((await call('manager@example.test',fisUrl)).status,200);assert.equal((await call('team@example.test',fisUrl)).status,403);
+for(const email of [owner,'care@example.test','manager@example.test']){
+ const persisted=(await (await call(email,'/api/ops/state')).json()).state.assets.find(x=>x.id===fa.id);assert.equal(persisted.photos[0].id,fa.photos[0].id);
+ const stored=await call(email,fisUrl);assert.equal(stored.status,200);assert.deepEqual(new Uint8Array(await stored.arrayBuffer()),png);
+}
 assert.equal((await call(owner,photoBase+'/'+fa.id+'/'+firstPhoto.id)).status,404);
 const belongingResult=await postPhotos('manager@example.test',{...belong,name:'Pertenencia con evidencia'});assert.equal(belongingResult.status,200);const bp=await belongingResult.json(),ba=bp.state.assets.find(x=>x.id===bp.id);
 assert.equal((await call('care@example.test',photoBase+'/'+ba.id+'/'+ba.photos[0].id)).status,200);
@@ -468,4 +472,25 @@ console.log('PASS inventory stationery, evidence creation and edits, protected s
  context.body=new FormData();context.body.append('data','same-operation');assert.equal((await vm.runInContext("evidenceRequest('asset-photos',{method:'POST',body})",context)).id,'saved');assert.equal(attempts,2);assert.equal(seen[0],seen[1]);
  assert.match(ui,/img data-evidence-src=/);assert.match(ui,/addEventListener\('toggle'/);assert.match(ui,/Quitar fotos seleccionadas/);
  console.log('PASS mobile evidence: sequential resize, size and count limits, retry same multipart ID, collapsed galleries defer downloads.');
+}
+
+
+// Existing equipment images are discoverable from both the inventory card and
+// the edit form. Viewing an already-saved image does not submit or edit a record.
+{
+ const ui=readFileSync(new URL('../dist/client/operations-ui.js',import.meta.url),'utf8');
+ const equipment={id:'fixture-equipment',name:'Bloque de yoga',category:'Fisioterapia',scope:'Renara',quantity:2,location:'Stand',condition:'Bueno',photos:[{id:'previous-photo',at:'2026-12-05T18:00:00Z'}],history:[]};
+ const unrelated={...equipment,id:'different-equipment',name:'Bicicleta',photos:[{id:'unrelated-photo'}]};
+ let opened;const context={cur:()=>({assets:[equipment,unrelated],assetResidents:[]}),ctl:{assetScope:'Renara',assetCategory:'Fisioterapia',assetCondition:'',assetArchived:'Activos',assetSearch:'Bloque de yoga',assetResident:''},admin:()=>false,dialog:(title,fields,submit,setup)=>{opened={title,fields,submit,setup}},crypto};
+ vm.createContext(context);
+ vm.runInContext(ui.slice(ui.indexOf('const E='),ui.indexOf('async function api('))+'\n'+ui.slice(ui.indexOf(' const assetPersonal='),ui.indexOf(' const pantryItems=')),context);
+ const cards=vm.runInContext('assetRows()',context);assert.match(cards,/Ver fotografías guardadas \(1\)/);assert.match(cards,/data-evidence-src="\/api\/ops\/asset-photos\/fixture-equipment\/previous-photo"/);assert(!cards.includes('unrelated-photo'));assert(!cards.includes('<img src='));
+ vm.runInContext('assetForm("fixture-equipment")',context);assert.match(opened.fields,/Ya guardadas: 1/);assert.match(opened.fields,/Ver fotografías guardadas \(1\)/);assert.match(opened.fields,/fixture-equipment\/previous-photo/);assert(!opened.fields.includes('unrelated-photo'));assert.match(opened.fields,/type="button" data-evidence-retry/);
+ vm.runInContext('assetForm("")',context);assert(!opened.fields.includes('previous-photo'));
+ const missing=vm.runInContext('assetPhotoGallery({photos:[]})',context);assert.match(missing,/Sin fotografías guardadas/);
+ const feedback={hidden:true};context.img={dataset:{evidenceSrc:'/api/ops/asset-photos/fixture-equipment/previous-photo'},closest:()=>({querySelector:()=>feedback}),removeAttribute(name){if(name==='data-evidence-src')delete this.dataset.evidenceSrc}};
+ vm.runInContext('loadEvidenceImage(img)',context);assert.equal(context.img.src,'/api/ops/asset-photos/fixture-equipment/previous-photo');assert.equal(context.img.dataset.evidenceUrl,context.img.src);assert.equal(context.img.dataset.evidenceSrc,undefined);
+ context.img.onerror();assert.equal(feedback.hidden,false);context.img.onload();assert.equal(feedback.hidden,true);
+ assert.match(ui,/data-evidence-retry/);
+ console.log('PASS equipment photo gallery: visible saved-photo count on equipment card and edit form, scoped pre-existing photo URLs, deferred downloads, load/error feedback and no additional upload.');
 }

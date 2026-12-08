@@ -15,3 +15,17 @@
 .ops .ops-asset-photo-grid figcaption{font-size:.84rem;overflow-wrap:anywhere}
 
 .ops .food-check{width:22px;height:22px;accent-color:#31563f}.ops [data-food-qty]{min-width:88px}.ops [data-food-dest]{min-width:105px}.ops [data-food-meal]{font-size:16px}.ops details summary{cursor:pointer;margin:8px 0;font-weight:600}
+
+/* A visible, touch-friendly disclosure on each equipment card and edit form. */
+.ops .ops-equipment-photos{border:1px solid #b8cbbe;border-radius:10px;background:#f3f8f3;padding:0 12px 0;min-width:0}
+.ops .ops-equipment-photos>summary{list-style:none;color:#294c3b;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px;margin:0;padding:10px 0;font-weight:700;cursor:pointer}
+.ops .ops-equipment-photos>summary::-webkit-details-marker{display:none}
+.ops .ops-equipment-photos>summary::after{content:"+";font-size:1.25rem;line-height:1}
+.ops .ops-equipment-photos[open]>summary::after{content:"−"}
+.ops .ops-equipment-photos[open]{padding-bottom:12px}
+.ops .ops-equipment-photos .ops-asset-photo-grid{margin-top:0}
+.ops .ops-equipment-photos img{height:clamp(120px,25vw,200px)}
+.ops .ops-photo-feedback{font-size:.82rem;color:#8f3829;padding:5px 0}
+.ops .ops-photo-feedback[hidden]{display:none}
+.ops .ops-photo-feedback button{font-size:.82rem;padding:5px 9px;margin-top:5px}
+.ops .ops-photo-empty{font-size:.85rem}
