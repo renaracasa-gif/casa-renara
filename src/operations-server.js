@@ -48,7 +48,8 @@ function opsResidents(s){return (s.residents||[]).filter(r=>r.active!==false&&(!
 const opsAssetScope=a=>a?.scope==='Residente'?'Residente':'Renara';
 function opsAssetResident(s,a){return a.residentKey?(s.residents||[]).find(r=>r.assetInventoryId===a.residentKey):(s.residents||[]).find(r=>r.name===a.resident)}
 function opsAssetResidentActive(s,a){const r=opsAssetResident(s,a);return !!r&&opsResidents(s).some(x=>x.name===r.name)}
-function opsAssetVisible(s,a,admin){return admin||!a.archived&&(opsAssetScope(a)==='Renara'?a.category==='Fisioterapia':opsAssetResidentActive(s,a))}
+function opsHouseholdAccess(s,actor){return actor?.role==='Administración'||['Encargada','Personal de farmacia'].includes(actor?.role)&&!!actor.email&&(s.operations?.access||[]).some(a=>a.active&&a.email===actor.email&&a.role===actor.role&&a.householdAssets===true)}
+function opsAssetVisible(s,a,admin,household=false){return admin||!a.archived&&(opsAssetScope(a)==='Renara'?household||a.category==='Fisioterapia':opsAssetResidentActive(s,a))}
 function opsAssetFields(a){const {name,category,quantity,unit,location,condition,code,maintenance,note,scope,resident,updatedAt,updatedBy,createdAt}=a||{};return {name,category,quantity,unit:unit||'Piezas',location,condition,code,maintenance,note,scope:opsAssetScope(a),resident,updatedAt,updatedBy,createdAt}}
 function opsAssetView(s,a,admin){const scope=opsAssetScope(a),resident=scope==='Residente'?(opsAssetResident(s,a)?.name||a.resident||''):'',residentActive=scope==='Residente'&&opsAssetResidentActive(s,a);
  return admin?{...a,scope,resident,residentActive,unit:a.unit||'Piezas'}:{...opsAssetFields(a),id:a.id,resident,residentActive,archived:false,photos:(a.photos||[]).map(({id,filename,at,bytes,contentType})=>({id,filename,at,bytes,contentType})),history:(a.history||[]).map(h=>({kind:h.kind,at:h.at,by:h.by,reason:h.reason,before:opsAssetFields(h.before)}))};
@@ -207,10 +208,10 @@ function opsView(s,role,actor={role},week,indicatorMonth){
   const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,pantryId:r.pantryId,quantity:r.quantity,unit:r.unit,replacement:r.replacement,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,pantryReceipt:r.pantryReceipt?{pantryId:r.pantryReceipt.pantryId,inventory:r.pantryReceipt.inventory||'Despensa',mode:r.pantryReceipt.mode,quantity:r.pantryReceipt.quantity,unit:r.pantryReceipt.unit,before:r.pantryReceipt.before,after:r.pantryReceipt.after,at:r.pantryReceipt.at}:null,addedToList:!!r.listId,depletionRecorded:!!r.depletionId,canCancel:opsCanCancelRequest(r,actor),cancelReason:r.cancelReason,cancelledAt:r.cancelledAt,cancelledBy:r.cancelledBy};
   if(admin&&r.type==='Desperdicio'&&r.productId&&r.quantity!=null){const p=(s.superProducts||[]).find(p=>p.id===r.productId),st=p&&superStats(s,p);if(st?.price!=null&&p.unit===r.unit)v.estimatedCost=centsRound(st.price*r.quantity)}return v;
  });
- return {role,team,requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p,actor)):[],cleaning:full?(o.cleaning||[]).map(p=>opsPantryView(s,p,actor,'cleaning')):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
+ return {role,team,householdAssets:opsHouseholdAccess(s,actor),requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p,actor)):[],cleaning:full?(o.cleaning||[]).map(p=>opsPantryView(s,p,actor,'cleaning')):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
  pharmacy:visiblePharmacy.map(p=>admin?{...p,category:opsMedicationCategory(p.category),stock:opsStock(p)}:{id:p.id,scope:p.scope,resident:p.resident,category:opsMedicationCategory(p.category),name:p.name,strength:p.strength,unit:p.unit,minimum:p.minimum,dailyUse:p.dailyUse,regimen:p.regimen,note:p.note,lots:p.lots,stock:opsStock(p)}),
  pharmacyReceipts:(o.pharmacyReceipts||[]).filter(r=>admin||r.scope==='General'||opsResidents(s).some(p=>p.name===r.resident)).slice(-100).map(r=>({id:r.id,scope:r.scope||'Residente',resident:r.resident,at:r.at,reason:r.reason,items:r.items,createdAt:r.createdAt,createdBy:r.createdBy?.email})),
- assets:(o.assets||[]).filter(a=>opsAssetVisible(s,a,admin)).map(a=>opsAssetView(s,a,admin)),assetResidents:(admin?(s.residents||[]):opsResidents(s)).map(r=>({name:r.name,active:opsResidents(s).some(x=>x.name===r.name)})),
+ assets:(o.assets||[]).filter(a=>opsAssetVisible(s,a,admin,opsHouseholdAccess(s,actor))).map(a=>opsAssetView(s,a,admin)),assetResidents:(admin?(s.residents||[]):opsResidents(s)).map(r=>({name:r.name,active:opsResidents(s).some(x=>x.name===r.name)})),
  prnEvents:(o.stockEvents||[]).filter(e=>e.prn&&visiblePharmacy.some(p=>p.id===e.prn.recipientId)&&visiblePharmacy.some(p=>p.id===e.productId)).map(({cost,store,...e})=>e),
  stockEvents:full?(o.stockEvents||[]).filter(e=>admin||visiblePharmacy.some(p=>p.id===e.productId)).map(e=>{const {cost,store,...rest}=e;return admin?e:rest}):[],
  ...(admin?{access:o.access||[],audit:(o.audit||[]).slice(-100).reverse(),lists:(s.shoppingLists||[]).filter(l=>!l.template).map(l=>({id:l.id,name:superListTitle(l)}))}:{})};
@@ -486,16 +487,17 @@ function opsApply(s,action,d,actor){
   requireValue(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)&&email!==actor.email,'Indica un correo válido diferente al de administración.');
   requireValue(opsRoles.includes(d.role),'Rol inválido.');const old=o.access.find(x=>x.email===email),values={email,name:opsRequireText(d.name,'Indica el nombre.'),role:d.role,active:d.active===true,updatedAt:stamp.createdAt,updatedBy:actor.email};
   if(d.position!==undefined)values.position=opsText(d.position,100);
+  if(d.householdAssets!==undefined){requireValue(typeof d.householdAssets==='boolean','Permiso de bienes inválido.');values.householdAssets=d.householdAssets;}
   if(d.staffName!==undefined){const selected=opsText(d.staffName,200);if(selected==='__auto__'){if(old)delete old.staffName;}else{requireValue(!selected||teamStaff(s).some(p=>rosterSamePerson(s,p,selected)),'Selecciona un colaborador activo.');requireValue(!selected||!o.access.some(a=>a!==old&&a.active&&a.staffName&&rosterSamePerson(s,a.staffName,selected)),'Esa ficha ya está vinculada a otra cuenta.');values.staffName=selected;}}
   if(old){Object.assign(old,values);result=old.id}else o.access.push({id,...values,...stamp});
  }else if(action==='assetSave'){
   const assets=o.assets??=[],old=d.id?find(assets,d.id):null;
   requireValue(!old||!old.archived,'Reactiva el bien antes de editarlo.');
-  requireValue(!old||opsAssetVisible(s,old,admin),'No tienes permiso para modificar este inventario.');
+  requireValue(!old||opsAssetVisible(s,old,admin,opsHouseholdAccess(s,actor)),'No tienes permiso para modificar este inventario.');
   const scope=d.scope||opsAssetScope(old),personal=scope==='Residente';
   requireValue(['Renara','Residente'].includes(scope)&&(!old||opsAssetScope(old)===scope),'No cambies el propietario del bien. Registra una ficha separada.');
   requireValue((personal?opsBelongingCategories:opsAssetCategories).includes(d.category)&&(personal?opsBelongingConditions:opsAssetConditions).includes(d.condition),'Selecciona categoría y estado.');
-  requireValue(admin||personal||d.category==='Fisioterapia','Solo puedes registrar equipo de fisioterapia o pertenencias de residentes.');
+  requireValue(admin||personal||d.category==='Fisioterapia'||opsHouseholdAccess(s,actor),'Solo puedes registrar equipo de fisioterapia o pertenencias de residentes.');
   requireValue(admin||(!Object.hasOwn(d,'cost')&&!Object.hasOwn(d,'acquired')),'Solo administración registra costos o datos de adquisición.');
   let resident=null,residentKey='',residentName='';
   if(personal){
