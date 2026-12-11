@@ -494,3 +494,26 @@ console.log('PASS inventory stationery, evidence creation and edits, protected s
  assert.match(ui,/data-evidence-retry/);
  console.log('PASS equipment photo gallery: visible saved-photo count on equipment card and edit form, scoped pre-existing photo URLs, deferred downloads, load/error feedback and no additional upload.');
 }
+
+
+ // Individual household permission: no financial or archive privileges.
+{
+ const backup=row;
+ try{
+  const state=JSON.parse(row.body);
+  state.operations.access=[{email:'manager@example.test',name:'Manager',role:'Encargada',active:true,householdAssets:true},{email:'care@example.test',name:'Care',role:'Personal de farmacia',active:true,householdAssets:true},{email:'other@example.test',name:'Other',role:'Personal de farmacia',active:true}];
+  row={...row,body:JSON.stringify(state)};
+  const item={scope:'Renara',category:'Cocina',name:'Utensilios de prueba individual',quantity:6,location:'Cocina',condition:'Bueno'};
+  const created=await opSave('manager@example.test','assetSave',item);assert.equal(created.status,200);const id=(await created.json()).id;
+  assert.equal((await opSave('care@example.test','assetSave',{...item,id,quantity:7,reason:'Conteo'})).status,200);
+  for(const email of ['manager@example.test','care@example.test']){
+   const {state}=await (await call(email,'/api/ops/state')).json();assert.equal(state.householdAssets,true);assert(state.assets.some(a=>a.id===id&&a.quantity===7));assert(!('cost' in state.assets.find(a=>a.id===id)));
+   assert.equal((await opSave(email,'assetSave',{...item,id,cost:100})).status,400);
+   assert.equal((await opSave(email,'assetArchive',{id,reason:'Test'})).status,400);
+  }
+  const {state:other}=await (await call('other@example.test','/api/ops/state')).json();assert.equal(other.householdAssets,false);assert(!other.assets.some(a=>a.id===id));
+  assert.equal((await opSave('other@example.test','assetSave',item)).status,400);
+  assert.equal((await opSave('other@example.test','assetSave',{...item,id})).status,400);
+ }finally{row=backup}
+ console.log('PASS individual household asset access, isolated from costs and archive');
+}
