@@ -104,7 +104,7 @@ async function evidencePhotoRoute(req,env,s,row,db,u,role,activity=false){
  const actor=opsActor(req,role),admin=role==='Administración',base=activity?'/api/ops/activity-photos':'/api/ops/asset-photos',collection=u.pathname===base;
  const action=activity?'teamActivity':'assetSave',prefix=activity?'activity-photo/':'asset-photo/';
  const records=()=>activity?(s.operations?.teamActivities||[]):(s.operations?.assets||[]);
- const visible=a=>activity?!a.archived:opsAssetVisible(s,a,admin);
+ const visible=a=>activity?!a.archived:opsAssetVisible(s,a,admin,opsHouseholdAccess(s,actor));
  const missing=()=>json({error:'Fotografía no encontrada.'},404);
  if(!env.BUCKET)return json({error:'Almacenamiento de fotografías no disponible.'},503);
  if(!collection&&req.method==='GET'){
