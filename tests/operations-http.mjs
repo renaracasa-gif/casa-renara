@@ -517,3 +517,23 @@ console.log('PASS inventory stationery, evidence creation and edits, protected s
  }finally{row=backup}
  console.log('PASS individual household asset access, isolated from costs and archive');
 }
+
+
+{
+ const backup=row;
+ try{
+  const fixture=JSON.parse(row.body),email='kitchen@example.test';
+  fixture.operations.access=[{email,name:'Kitchen',role:'Personal de cocina',active:true}];fixture.operations.pantry=[];fixture.operations.cleaning=[{id:'hidden-cleaning',name:'Cloro'}];fixture.operations.pharmacy=[{id:'hidden-pharmacy',name:'Medicamento'}];fixture.operations.assets=[{id:'hidden-asset',name:'Equipo'}];fixture.superProducts=[];
+  row={...row,body:JSON.stringify(fixture)};
+  const view=async()=> (await (await call(email,'/api/ops/state')).json()).state;
+  const v=await view();assert.equal(v.role,'Personal de cocina');for(const k of ['pharmacy','cleaning','residents','assets','requests'])assert.equal(v[k].length,0,k);assert(!('records' in v));assert(!('access' in v));
+  const item={inventory:'Despensa',name:'Arroz cocina prueba',unit:'kg',quantity:2,minimum:1,at:'2026-12-01T08:00'};
+  const created=await opSave(email,'pantrySave',item);assert.equal(created.status,200,await created.clone().text());const id=(await created.json()).id;
+  assert.equal((await opSave(email,'pantrySave',{...item,id,quantity:0})).status,200);assert.equal((await view()).pantry.find(p=>p.id===id).quantity,0);
+  assert.equal((await opSave(email,'pantryNotify',{inventory:'Despensa',id,quantity:2})).status,200);
+  for(const [action,data] of [['pantrySave',{...item,inventory:'Limpieza'}],['pantryNotify',{id,inventory:'Limpieza'}],['pantryArchive',{id,reason:'Test'}],['assetSave',{}],['pharmacySave',{}],['access',{}],['teamActivity',{}],['decision',{}]])assert.equal((await opSave(email,action,data)).status,400,action);
+  for(const url of ['/api/state','/api/ops/food-plan','/api/ops/asset-photos','/api/ops/activity-photos'])assert.equal((await call(email,url)).status,403,url);
+  assert.deepEqual(JSON.parse(row.body).records,fixture.records);
+ }finally{row=backup}
+ console.log('PASS kitchen role: pantry-only counts and notices, denied clinical, finance and team operations');
+}
