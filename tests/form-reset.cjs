@@ -23,3 +23,18 @@ vm.createContext(c);vm.runInContext('let busy=false,handle;\n'+funcs,c);
  assert.equal(calls.length,1);assert.match(elements.error.textContent,/Revisa el día/);assert.equal(modal.open,true);assert.equal(elements.save.disabled,false);
  console.log('PASS form reset: blocked payroll → enabled event save, DD/MM/AA parsed, invalid date stays editable');
 })().catch(e=>{console.error(e);process.exitCode=1});
+
+
+// Expense breakdown: exact cents, decimal comma, clear row errors, invalid amounts.
+{
+ const ui=fs.readFileSync(path.join(root,'dist/client/integrated-ui.js'),'utf8');
+ const ctx={canonicalExpenseCategory:v=>String(v||'').trim()};
+ vm.createContext(ctx);vm.runInContext(ui.slice(ui.indexOf('function spendingLineAmount('),ui.indexOf('function spendForm(')),ctx);
+ const rows=[{concept:'Jamaica',category:'Alimentos',amount:'65'},{concept:'Azúcar',category:'Alimentos',amount:'13,25'},{concept:'Pendiente',category:'Alimentos',amount:'33.10'}];
+ ctx.rows=rows;assert.equal(vm.runInContext('spendingRowsTotal(rows)',ctx),111.35);
+ assert.equal(vm.runInContext('spendingLinesFromRows(rows)[1].amount',ctx),13.25);
+ for(const invalid of ['','0','-2','1.234','1e3','NaN']){ctx.bad=invalid;assert.throws(()=>vm.runInContext('spendingLinesFromRows([{concept:"X",category:"Alimentos",amount:bad}])',ctx),/concepto 1/)}
+ assert.throws(()=>vm.runInContext('spendingLinesFromRows([{concept:"",category:"Alimentos",amount:"12"}])',ctx),/concepto 1/);
+ assert.match(ui,/data-spending-row/);assert.match(ui,/f.amount.readOnly=split/);
+ console.log('PASS expense breakdown: exact cents and decimal comma, row validation and automatic total');
+}
