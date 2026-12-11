@@ -100,6 +100,7 @@ function assetPhotoType(b){
  return '';
 }
 async function evidencePhotoRoute(req,env,s,row,db,u,role,activity=false){
+ if(role==='Personal de cocina')return json({error:'Acceso restringido a fotografías.'},403);
  if(!activity&&role==='Colaborador')return json({error:'No tienes acceso al inventario.'},403);
  const actor=opsActor(req,role),admin=role==='Administración',base=activity?'/api/ops/activity-photos':'/api/ops/asset-photos',collection=u.pathname===base;
  const action=activity?'teamActivity':'assetSave',prefix=activity?'activity-photo/':'asset-photo/';
