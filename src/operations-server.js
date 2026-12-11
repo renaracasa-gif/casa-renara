@@ -1,5 +1,5 @@
 // Operational workspace; the financial ledger is never changed by these actions.
-const opsRoles=['Encargada','Personal de farmacia','Colaborador'];
+const opsRoles=['Encargada','Personal de farmacia','Colaborador','Personal de cocina'];
 const opsCategories=['Alimentos','Limpieza','Farmacia e insumos de enfermería','Otros'];
 const opsTypes=['Solicitud','Por agotarse','Agotado','Desperdicio'];
 const opsAssetCategories=['Fisioterapia','Mobiliario','Equipo médico','Cocina','Limpieza y equipo','Electrónica','Papelería','Otros'];
@@ -202,6 +202,7 @@ function opsPantryView(s,p,actor,key='pantry'){
 }
 function opsView(s,role,actor={role},week,indicatorMonth){
  const o=s.operations||{},admin=role==='Administración',manager=role==='Encargada',full=admin||manager;
+ if(role==='Personal de cocina')return {role,team:{me:{position:'Cocina'}},requests:[],menus:[],products:opsPantryCatalog(s).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})),residents:[],pharmacy:[],pharmacyReceipts:[],assets:[],assetResidents:[],stockEvents:[],prnEvents:[],pantry:(o.pantry||[]).filter(p=>!p.archived).map(p=>opsPantryView(s,p,actor)),cleaning:[]};
  const team=teamView(s,actor,week,indicatorMonth);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],pharmacyReceipts:[],assets:[],assetResidents:[],stockEvents:[],prnEvents:[],pantry:[],cleaning:[]};
  const visiblePharmacy=(o.pharmacy||[]).filter(p=>opsVisiblePharmacy(s,p,admin));
  const requests=(o.requests||[]).filter(r=>(full||opsIsPharmacy(r))&&(admin||!r.pharmacyId||visiblePharmacy.some(p=>p.id===r.pharmacyId))).map(r=>{
@@ -219,6 +220,7 @@ function opsView(s,role,actor={role},week,indicatorMonth){
 function opsApply(s,action,d,actor){
  const role=actor.role,admin=role==='Administración',full=admin||role==='Encargada';requireValue(admin||opsRoles.includes(role),'No tienes acceso operativo.');
  requireValue(d&&typeof d==='object','Datos inválidos.');
+ const kitchen=role==='Personal de cocina';if(kitchen)requireValue(['pantrySave','pantryNotify'].includes(action)&&opsInventoryKey(d.inventory)==='pantry','Personal de cocina solo gestiona despensa y avisos de reposición.');
  const o=opsData(s),find=(arr,id)=>{const x=arr.find(x=>x.id===id);requireValue(x,'Registro no encontrado.');return x};
  const requestId=opsRequireText(d.requestId,'Falta el identificador de la operación.',100);
  const existing=o.audit.find(a=>a.requestId===requestId&&a.actor.id===actor.id);
@@ -232,7 +234,7 @@ function opsApply(s,action,d,actor){
  }
  requireValue(role!=='Colaborador','Acceso restringido al espacio de equipo.');
  if(action==='pantrySave'){
-  requireValue(full,'Solo Administración y Encargada gestionan estos inventarios.');
+  requireValue(full||kitchen,'Acceso restringido a inventario.');
   const key=opsInventoryKey(d.inventory),pantry=o[key]||[],old=d.id?find(pantry,d.id):null;
   requireValue(!old?.archived,'Restaura el producto antes de actualizarlo.');
   const chosen=!old&&d.productId?opsPantryCatalog(s,key).find(p=>p.id===d.productId):null;
@@ -251,7 +253,7 @@ function opsApply(s,action,d,actor){
   if(old){(old.history??=[]).push({quantity:old.quantity,minimum:old.minimum,at:old.at,note:old.note,by:old.updatedBy,recordedAt:old.updatedAt});Object.assign(old,values);result=old.id}
   else (o[key]??=[]).push({id,...values,history:[],...stamp});
  }else if(action==='pantryNotify'){
-  requireValue(full,'Solo Administración y Encargada pueden avisar sobre estos inventarios.');
+  requireValue(full||kitchen,'Acceso restringido a avisos de inventario.');
   const key=opsInventoryKey(d.inventory),p=find(o[key]||[],d.id),existing=opsPantryPending(s,p,key);
   requireValue(!p.archived,'El producto se eliminó del inventario.');
   requireValue(!existing,'Ya hay una solicitud o aviso abierto de este producto. Revisa Solicitudes.');
