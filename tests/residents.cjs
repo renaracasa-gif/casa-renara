@@ -98,3 +98,12 @@ assert.equal(run("JSON.stringify(enrollmentPayload({mode:'Pagada',amount:'',note
 assert.equal(run("enrollmentBadge({status:'Pagada'})"),'<span class="finance paid">Pagada</span>');
 assert.equal(run("enrollmentBadge({status:'En plazos'})"),'<span class="finance partial">En plazos</span>');
 console.log('PASS enrollment status: paid, undefined, installments, waived; historical charges and receipts preserved; automatic completion, voided payments excluded, UI labels and safe folios');
+
+
+ // Additional charges are corrected separately from real payments and receipts.
+run(`globalThis.chargeLedger={residents:[{name:'Cargo prueba'}],charges:[{id:'extra',person:'Cargo prueba',category:'Laboratorio',amount:600,date:'2026-12-01',period:'2026-12',note:'Inicial'},{id:'ins',person:'Cargo prueba',category:'Inscripción',amount:1000,date:'2026-12-01'}],records:[{id:'payment',kind:'Cobro',person:'Cargo prueba',category:'Laboratorio',amount:300,folio:'REN-1234'}]};globalThis.patch={id:'extra',person:'Cargo prueba',category:'Laboratorio',amount:500,date:'2026-12-02',period:'2026-12',note:'Corregido',reason:'Importe real'};globalThis.beforeRecords=JSON.stringify(chargeLedger.records);apply(chargeLedger,'chargeEdit',patch,'test')`);
+assert.equal(run('chargeLedger.charges[0].amount'),500);assert.equal(run('chargeLedger.charges[0].history[0].before.amount'),600);assert.equal(run('chargeLedger.charges[0].history[0].reason'),'Importe real');assert.equal(run('JSON.stringify(chargeLedger.records)'),run('beforeRecords'));
+for(const change of [{amount:200},{category:'Otro'},{person:'Otro'},{reason:''},{period:'2026-13'},{id:'ins'}])assert.throws(()=>run(`apply(chargeLedger,'chargeEdit',{...patch,...${JSON.stringify(change)}},'test')`));
+assert.equal(run('chargeLedger.charges[0].amount'),500);assert.equal(run('JSON.stringify(chargeLedger.records)'),run('beforeRecords'));
+const chargeUI=fs.readFileSync(path.join(root,'dist/client/residents.js'),'utf8');assert.match(chargeUI,/Detalle de cargos adicionales/);assert.match(chargeUI,/btn\('Editar cargo','editCharge',c.id\)/);
+console.log('PASS additional charge correction, audit trail and receipt protection');
