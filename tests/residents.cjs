@@ -107,3 +107,13 @@ for(const change of [{amount:200},{category:'Otro'},{person:'Otro'},{reason:''},
 assert.equal(run('chargeLedger.charges[0].amount'),500);assert.equal(run('JSON.stringify(chargeLedger.records)'),run('beforeRecords'));
 const chargeUI=fs.readFileSync(path.join(root,'dist/client/residents.js'),'utf8');assert.match(chargeUI,/Detalle de cargos adicionales/);assert.match(chargeUI,/btn\('Editar cargo','editCharge',c.id\)/);
 console.log('PASS additional charge correction, audit trail and receipt protection');
+
+
+ // Outstanding additional charges remain visible independently of monthly and enrollment balances.
+vm.runInContext(chargeUI.slice(chargeUI.indexOf('function residentAdditionalBalances('),chargeUI.indexOf('const residentRender=')),ctx);
+run(`globalThis.extraLedger={charges:[{person:'A',category:'Otro',amount:200,note:'Evento Navidad',period:'2026-12'},{person:'A',category:'Laboratorio',amount:400,period:'2026-11'},{person:'A',category:'Inscripción',amount:1000},{person:'A',category:'Estancia por día',amount:500},{person:'A',category:'Otro',amount:900,voided:true},{person:'B',category:'Otro',amount:400}],records:[{kind:'Cobro',person:'A',category:'Mensualidad',amount:10100},{kind:'Cobro',person:'A',category:'Otro',amount:900,voided:true},{kind:'Cobro',person:'A',category:'Mensualidad',amount:10200,concepts:[{category:'Mensualidad',amount:10000},{category:'Laboratorio',amount:200}]}]};globalThis.extras=()=>residentAdditionalBalances(extraLedger,'A')`);
+assert.equal(run('extras().length'),2);assert.equal(run('extras().find(g=>g.category==="Otro").pending'),200);assert.equal(run('extras().find(g=>g.category==="Laboratorio").pending'),200);
+assert.equal(run('extras().find(g=>g.category==="Otro").descriptions[0]'),'Evento Navidad');
+run(`extraLedger.records.push({kind:'Cobro',person:'A',category:'Otro',amount:200})`);assert.equal(run('extras().find(g=>g.category==="Otro").pending'),0);
+assert.match(chargeUI,/Cobros adicionales pendientes/);assert.match(chargeUI,/residentAdditionalNotice\(state,r.name\)/);
+console.log('PASS additional-charge notices, mixed payments, historical balances, voids and separation from monthly tuition');
