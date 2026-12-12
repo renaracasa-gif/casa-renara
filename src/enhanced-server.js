@@ -82,7 +82,20 @@ function upgraded(s,action,d,actor){
  const obj=resident?{name,stayMode:d.stayMode||'Mensual',dailyRate:d.stayMode==='Por día'?(d.dailyRate||0):Math.round(d.fee/30*100)/100,phone:d.phone||'',fee:d.fee,day:d.day,start:d.start,active:d.active,enrollment:d.enrollment}:{name,base:d.base,rate:d.rate};if(item)Object.assign(item,obj);else list.push(obj);return true;}
  if(action==='archiveEdit'){d={...d,category:canonicalExpenseCategory(d.category)};requireValue((s.renaraPrivate?.catalog||[]).some(x=>x.id===d.id),'Compra desconocida.');money(d.amount);requireValue(rubros.includes(d.category),'Rubro inválido.');if(d.date)date(d.date);s.purchaseChanges??={};s.purchaseChanges[d.id]={date:d.date,category:d.category,amount:d.amount,note:d.note,merchant:d.merchant};return true;}
  if(action==='purchaseEdit'){d={...d,category:canonicalExpenseCategory(d.category)};const r=old(s.records,d.id);requireValue(r.kind==='Gasto'&&rubros.includes(d.category),'Compra inválida.');change(r,{category:d.category,note:d.note,merchant:d.merchant});return true;}
- if(action==='chargeEdit'){const r=old(s.charges,d.id);money(d.amount,true);date(d.date);requireValue(s.residents.some(x=>x.name===d.person),'Selecciona residente.');change(r,d);return true;}
+ if(action==='chargeEdit'){
+  const r=old(s.charges,d.id),reserved=['Inscripción','Estancia por día','Mensualidad','Anticipo','Recargo por mora'];
+  requireValue(!reserved.includes(r.category)&&!r.voided,'Este cargo se corrige desde su módulo de origen.');money(d.amount);date(d.date);
+  requireValue(d.person===r.person&&s.residents.some(x=>x.name===r.person),'No se puede cambiar el residente de este cargo.');
+  requireValue(typeof d.category==='string'&&!reserved.includes(d.category)&&[r.category,'Laboratorio','Barandales','Otro'].includes(d.category),'Selecciona un concepto adicional válido.');
+  requireValue(typeof d.period==='string'&&/^\d{4}-(0[1-9]|1[0-2])$/.test(d.period),'Selecciona el mes del cargo.');
+  requireValue(typeof d.reason==='string'&&d.reason.trim().length>0,'Indica el motivo de la corrección.');
+  const paid=centsRound(s.records.filter(x=>x.kind==='Cobro'&&x.person===r.person&&!x.voided).reduce((n,x)=>n+incomePart(x,r.category),0));
+  const total=centsRound(s.charges.filter(x=>!x.voided&&x.person===r.person&&x.category===r.category).reduce((n,x)=>n+x.amount,0));
+  const next=centsRound(total-r.amount+(d.category===r.category?d.amount:0));
+  requireValue(d.category===r.category||paid===0,'Ya hay pagos registrados para este concepto. Conserva la categoría o concilia primero los pagos.');
+  requireValue(next>=Math.min(total,paid),'La corrección dejaría cargos inferiores a los pagos ya registrados.');
+  change(r,{category:d.category,amount:d.amount,date:d.date,period:d.period,note:String(d.note||'').trim().slice(0,1000)});r.history[r.history.length-1].reason=d.reason.trim().slice(0,500);return true;
+ }
  if(action==='adjust'){const r=old(s.records,d.id);requireValue(!r.voided&&!r.allocations&&!r.spendingType,'Corrige este pago desde su módulo de origen para conservar los vínculos.');requireValue(!r.terminationId,'Los pagos de baja conservan su desglose. Revisa su expediente.');requireValue(r.kind===d.kind,'Tipo inválido.');if(d.date)date(d.date);if(d.amount!==null)money(d.amount);else requireValue(r.amount==null,'Falta importe.');
  requireValue([...accounts,'Por identificar','Personal'].includes(d.account),'Cuenta inválida.');
  if(d.kind==='Traslado')requireValue(accounts.includes(d.to)&&accounts.includes(d.account)&&d.account!==d.to,'Elige cuentas distintas.');
