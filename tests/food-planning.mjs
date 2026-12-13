@@ -22,7 +22,7 @@ const opts={days:15,start,people:2},url=(opt=opts)=>'/api/ops/food-plan?'+new UR
 for(const email of [care,member,'unknown@example.test'])assert.equal((await call(email,url())).status,403);
 assert.equal((await call(manager,url({...opts,days:8}))).status,400);
 assert.equal((await call(owner,url({...opts,people:0}))).status,400);
-for(const days of [7,15,30]){const response=await call(manager,url({...opts,days}));assert.equal(response.status,200,await response.clone().text());const {plan}=await response.json();assert.equal(plan.menu.length,days);assert.equal(plan.end,add(start,days-1));assert.equal(plan.menu[0].breakfast.text,'Desayuno personalizado');assert(plan.menu.some(d=>d.lunch.ingredients.length));assert(!JSON.stringify(plan).includes('financial-secret'));assert(!JSON.stringify(plan).includes('12345'));assert(!JSON.stringify(plan).includes('Registro retirado'));assert(!JSON.stringify(plan).includes('Fármaco'));}
+for(const days of [7,15,21,30]){const response=await call(manager,url({...opts,days}));assert.equal(response.status,200,await response.clone().text());const {plan}=await response.json();assert.equal(plan.menu.length,days);assert.equal(plan.end,add(start,days-1));assert.equal(plan.menu[0].breakfast.text,'Desayuno personalizado');assert(plan.menu.some(d=>d.lunch.ingredients.length));assert(!JSON.stringify(plan).includes('financial-secret'));assert(!JSON.stringify(plan).includes('12345'));assert(!JSON.stringify(plan).includes('Registro retirado'));assert(!JSON.stringify(plan).includes('Fármaco'));}
 const {plan}=await (await call(owner,url())).json();const find=name=>plan.rows.find(r=>r.name===name);
 assert.equal(find('Harina integral').count,4);assert.equal(find('Harina integral').quantity,3);assert.equal(find('Harina integral').open,2);assert.equal(find('Harina integral').requests.length,2);assert.equal(find('Azúcar').quantity,0);assert.equal(find('Sal').quantity,null);assert.equal(find('Detergente').quantity,2);assert.equal(find('Jitomate').destination,'Mercado');assert.equal(find('Café').referenceRate,.1);assert.equal(plan.last.Súper.at.slice(0,10),add(start,-14));assert.equal(plan.last.Mercado.at.slice(0,10),add(start,-7));assert.equal(row.rev,0);
 // Market only: keep supermarket rows deferred and reject them on the server, even
@@ -41,6 +41,16 @@ assert.equal((await save(owner,'foodListSave',{...marketOpts,items:[{key:find('H
 assert.equal((await save(owner,'foodListSave',{...marketOpts,items:[{key:find('Harina integral').key,quantity:3,destination:'Súper'}]})).status,400);
 assert.equal(row.rev,0);
 assert.equal((await call(owner,url({...opts,purchaseMode:'invalid'}))).status,400);
+const superOpts={...opts,days:21,purchaseMode:'super'};
+const superPlan=(await (await call(owner,url(superOpts))).json()).plan;
+assert.equal(superPlan.menu.length,21);
+assert.equal(superPlan.schedule.Súper.interval,21);
+assert(superPlan.rows.filter(r=>r.quantity!==0&&!r.deferred).every(r=>r.destination==='Súper'));
+const deferredMarket=superPlan.rows.find(r=>r.destination==='Mercado'&&r.deferred);
+assert(deferredMarket);
+assert.equal((await save(owner,'foodListSave',{...superOpts,items:[{key:deferredMarket.key,quantity:1,destination:'Súper'}]})).status,400);
+assert.equal((await save(owner,'foodListSave',{...superOpts,items:[{key:deferredMarket.key,quantity:1,destination:'Mercado'}]})).status,400);
+assert.equal(row.rev,0);
 const selections=[{key:find('Harina integral').key,quantity:3,destination:'Súper'},{key:find('Jitomate').key,quantity:15,destination:'Mercado'},{key:find('Sal').key,quantity:null,destination:'Súper'}];
 assert.equal((await save(manager,'foodListSave',{...opts,items:selections})).status,400);
 assert.equal((await save(owner,'foodListSave',{...opts,items:[{...selections[0],quantity:0}]})).status,400);

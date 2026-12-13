@@ -79,11 +79,11 @@ const marketRecipes={
 };
 const foodKey=(n,u)=>normalized(n).replace(/\s+/g,' ')+'|'+u;
 const foodRound=(q,u)=>Math.ceil(Math.max(0,q)*(u==='pza'?1:100)-1e-8)/(u==='pza'?1:100);
-function foodDestination(v){const t=normalized(v);if(/mercado|tianguis|central de abastos|verduler|fruter|carnicer|polleria|pescader/.test(t))return 'Mercado';if(/super|walmart|bodega|aurrera|soriana|chedraui|costco|sam.s|chedraui|la comer|city market/.test(t))return 'Súper';return ''}
+function foodDestination(v){const t=normalized(v);if(/mercado|tianguis|central de abastos|verduler|fruter|carnicer|polleria|pescader/.test(t))return 'Mercado';if(/tiendas 3b|\b3b\b|gran bodega|la pastora|super|walmart|bodega|aurrera|soriana|chedraui|costco|sam.s|chedraui|la comer|city market/.test(t))return 'Súper';return ''}
 function foodDefaultDestination(row){return row.category===superCategories[0]&&/^(manzana|platano|banana|papaya|naranja|jitomate|tomate|zanahoria|calab|papa\b|chayote|cebolla|pollo|pechuga|muslo|pescado|filete|tilapia|merluza|carne|res\b|bistec|ejote|lechuga|aguacate|pepino|limon|mango|fresa|pera\b|verdura|fruta|brocoli|cilantro|espinaca|acelga|chile|apio|ajo|col\b|sandia|melon|pina|mandarina|guayaba|champinon|nopal)/.test(normalized(row.name))?'Mercado':'Súper'}
-function foodOptions(s,d){const days=Number(d.days),start=opsDate(d.start||superNow().slice(0,10)),people=Number(d.people??Math.max(1,opsResidents(s).length));requireValue([7,15,30].includes(days),'Elige un periodo de 7, 15 o 30 días.');requireValue(Number.isInteger(people)&&people>=1&&people<=100,'Indica de 1 a 100 comensales.');const purchaseMode=d.purchaseMode||'both';requireValue(['both','market'].includes(purchaseMode),'Elige un tipo de compra válido.');return {days,start,people,purchaseMode}}
+function foodOptions(s,d){const days=Number(d.days),start=opsDate(d.start||superNow().slice(0,10)),people=Number(d.people??Math.max(1,opsResidents(s).length));requireValue([7,15,21,30].includes(days),'Elige un periodo de 7, 15, 21 o 30 días.');requireValue(Number.isInteger(people)&&people>=1&&people<=100,'Indica de 1 a 100 comensales.');const purchaseMode=d.purchaseMode||'both';requireValue(['both','market','super'].includes(purchaseMode),'Elige un tipo de compra válido.');return {days,start,people,purchaseMode}}
 function foodPlan(s,d,asOf=superNow()){
- const {days,start,people,purchaseMode}=foodOptions(s,d),marketOnly=purchaseMode==='market',definitions={...foodIngredients,...marketIngredients},end=superDateAdd(start,days-1),o=s.operations||{},rows=new Map(),purchases=superPurchasesFor(s,null,asOf),lists=(s.shoppingLists||[]).filter(l=>!l.template),last={Súper:null,Mercado:null},warnings=[];
+ const {days,start,people,purchaseMode}=foodOptions(s,d),marketOnly=purchaseMode==='market',superOnly=purchaseMode==='super',definitions={...foodIngredients,...marketIngredients},end=superDateAdd(start,days-1),o=s.operations||{},rows=new Map(),purchases=superPurchasesFor(s,null,asOf),lists=(s.shoppingLists||[]).filter(l=>!l.template),last={Súper:null,Mercado:null},warnings=[];
  const catalog=(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category));
  const touch=(name,unit,category=superCategories[0],productId='')=>{category=category==='Alimentos'?superCategories[0]:superCategories.includes(category)?category:'Otros';const key=foodKey(name,unit);if(!rows.has(key))rows.set(key,{key,name,unit,category,productId,pantry:null,requests:[],purchase:null,rate:null,referenceRate:null,estimatedStock:null,need:0,allocated:0,open:0,openUnknown:false,source:[],relevant:false});const r=rows.get(key);if(productId)r.productId=productId;return r};
  for(const p of catalog){if(!opsPantryUnits.includes(p.unit))continue;const r=touch(p.name,p.unit,p.category,p.id),stats=superStats(s,p,asOf);r.purchase=stats.rows.at(-1)||null;r.rate=stats.rate;r.estimatedStock=stats.stock;r.relevant=!!r.purchase&&r.category===superCategories[0]}
@@ -138,10 +138,10 @@ function foodPlan(s,d,asOf=superNow()){
   if(r.need)reason.push('Ingredientes de menú');if(r.rate!=null)reason.push('Consumo observado');else if(r.referenceRate!=null)reason.push('Compra histórica / duración prevista');if(r.pantry&&count<=min)reason.push('Reposición de despensa');if(r.requests.length)reason.push('Solicitud / aviso');if(r.open||r.openUnknown)reason.push('Lista pendiente');
   const suggested=qty>0?qty:(!r.openUnknown&&(unknownRequest&&!r.open||r.pantry&&count<=min&&rateNeed===null&&!r.need&&!r.open)?null:0);
   const destination=marketOnly?(marketAvailable(r)?'Mercado':'Súper'):foodDestination(r.purchase?.store)||r.lastChannel||foodDefaultDestination(r);
-  const deferred=marketOnly&&destination!=='Mercado'&&suggested!==0;
+  const deferred=(marketOnly&&destination!=='Mercado'||superOnly&&destination!=='Súper')&&suggested!==0;
   return {key:r.key,name:r.name,unit:r.unit,category:r.category,productId:r.productId,destination,deferred,count,countAt:at,minimum:min,stock,stockBasis:r.stockBasis,stale:!!r.stale,menuNeed:foodRound(r.need,r.unit),rate:r.rate,referenceRate:r.referenceRate,requested:requested||null,unknownRequest,requests:r.requests,open:foodRound(r.open,r.unit),openUnknown:r.openUnknown,quantity:suggested,reason:reason.join(' · '),review:stock==null||!!r.stale||unknownRequest||r.openUnknown||!!r.incoming||r.rate==null&&r.referenceRate!=null};
  }).sort((a,b)=>a.destination.localeCompare(b.destination)||a.name.localeCompare(b.name,'es'));
- const schedule={};for(const [place,interval] of [['Súper',15],['Mercado',7]])schedule[place]={interval,next:last[place]?superDateAdd(last[place].at.slice(0,10),interval):null};
+ const schedule={};for(const [place,interval] of [['Súper',21],['Mercado',7]])schedule[place]={interval,next:last[place]?superDateAdd(last[place].at.slice(0,10),interval):null};
  return {days,start,end,people,purchaseMode,menu,custom,rows:result,last,schedule,warnings:[...new Set(warnings)]};
 }
 function foodSaveMenu(s,d,actor,stamp){
@@ -154,14 +154,14 @@ function foodSaveMenu(s,d,actor,stamp){
 }
 function foodSaveLists(s,d,actor,requestId){
  const plan=foodPlan(s,d);requireValue(Array.isArray(d.items)&&d.items.length>0&&d.items.length<=200,'Selecciona de 1 a 200 productos.');const selected=new Set(),groups={Súper:[],Mercado:[]},links={Súper:[],Mercado:[]};
- for(const i of d.items){const r=plan.rows.find(x=>x.key===i.key);requireValue(r&&!selected.has(i.key)&&['Súper','Mercado'].includes(i.destination),'Producto o destino inválido.');requireValue(plan.purchaseMode!=='market'||i.destination==='Mercado'&&r.destination==='Mercado'&&!r.deferred,'En modo solo mercado no se pueden guardar compras de súper.');selected.add(i.key);
+ for(const i of d.items){const r=plan.rows.find(x=>x.key===i.key);requireValue(r&&!selected.has(i.key)&&['Súper','Mercado'].includes(i.destination),'Producto o destino inválido.');requireValue(plan.purchaseMode==='both'||(i.destination===(plan.purchaseMode==='market'?'Mercado':'Súper')&&r.destination===i.destination&&!r.deferred),'El producto no corresponde al tipo de compra seleccionado.');selected.add(i.key);
   const q=i.quantity===null?null:opsNumber(i.quantity,'Indica cantidad positiva o por confirmar.');requireValue(q===null||(r.unit==='pza'?Number.isInteger(q):Math.abs(q*100-Math.round(q*100))<1e-6),'Usa piezas enteras o hasta dos decimales en kg y L.');
   groups[i.destination].push({name:r.name,productId:r.productId||undefined,category:r.category,unit:r.unit,quantity:q,price:null,store:i.destination,note:r.reason||'Planeación de compras',bought:false});
   links[i.destination].push(...r.requests.map(x=>x.id));
  }
  const result={};
  for(const dest of ['Súper','Mercado'])if(groups[dest].length){
-  const interval=dest==='Mercado'?7:15,batches=Array.from({length:Math.ceil(plan.days/interval)},(_,i)=>({date:superDateAdd(plan.start,i*interval),items:[]}));
+  const interval=dest==='Mercado'?7:21,batches=Array.from({length:Math.ceil(plan.days/interval)},(_,i)=>({date:superDateAdd(plan.start,i*interval),items:[]}));
   for(const item of groups[dest]){
    const r=plan.rows.find(x=>foodKey(item.name,item.unit)===x.key),scale=item.unit==='pza'?1:100;
    if(item.quantity===null){batches[0].items.push(item);continue}
