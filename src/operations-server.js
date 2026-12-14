@@ -495,6 +495,9 @@ function opsApply(s,action,d,actor){
  }else if(action==='assetSave'){
   const assets=o.assets??=[],old=d.id?find(assets,d.id):null;
   requireValue(!old||!old.archived,'Reactiva el bien antes de editarlo.');
+  const removedPhotoIds=d.removedPhotoIds===undefined?[]:d.removedPhotoIds;
+  requireValue(Array.isArray(removedPhotoIds)&&removedPhotoIds.length<=20&&new Set(removedPhotoIds).size===removedPhotoIds.length,'Selección de fotografías inválida.');
+  requireValue(!removedPhotoIds.length||admin&&old&&removedPhotoIds.every(pid=>typeof pid==='string'&&(old.photos||[]).some(photo=>photo.id===pid)),'Solo administración puede quitar fotografías de esta ficha; revisa la selección.');
   requireValue(!old||opsAssetVisible(s,old,admin,opsHouseholdAccess(s,actor)),'No tienes permiso para modificar este inventario.');
   const scope=d.scope||opsAssetScope(old),personal=scope==='Residente';
   requireValue(['Renara','Residente'].includes(scope)&&(!old||opsAssetScope(old)===scope),'No cambies el propietario del bien. Registra una ficha separada.');
@@ -519,7 +522,7 @@ function opsApply(s,action,d,actor){
   const values={scope,resident:residentName,residentKey,name,category:d.category,condition:d.condition,quantity,unit,location,code,maintenance:personal?'':opsDate(d.maintenance,true),note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
   if(admin){values.acquired=opsDate(d.acquired,true);values.cost=opsNumber(d.cost,'Revisa el costo total.',{optional:true,zero:true})}
   if(resident&&!resident.assetInventoryId)resident.assetInventoryId=residentKey;
-  if(old){const {history,photos,...before}=old;(old.history??=[]).push({kind:'Actualización',at:stamp.createdAt,by:actor.email,reason,before});Object.assign(old,values);result=old.id}
+  if(old){const {history,photos,...before}=old;(old.history??=[]).push({kind:'Actualización',at:stamp.createdAt,by:actor.email,reason,before});if(removedPhotoIds.length){old.photos=photos.filter(photo=>!removedPhotoIds.includes(photo.id));old.history.push({kind:'Fotografías retiradas',at:stamp.createdAt,by:actor.email,reason:'Fotografías retiradas: '+removedPhotoIds.length,before,removedPhotoIds:[...removedPhotoIds]});}Object.assign(old,values);result=old.id}
   else assets.push({id,...values,archived:false,history:[],...stamp});
  }else if(action==='assetArchive'||action==='assetRestore'){
   requireValue(admin,'Solo administración gestiona el inventario de equipo.');
