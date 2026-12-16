@@ -190,11 +190,17 @@ export default {async fetch(req,env){
  }
  if(path==='/api/ops/state'&&req.method==='GET')return json({state:opsView(s,role,opsActor(req,role),u.searchParams.get('week'),u.searchParams.get('indicatorMonth')),rev:row.rev});
  if(path==='/api/ops/save'&&req.method==='POST'){
-  const week=teamWeek(u.searchParams.get('week')),indicatorMonth=u.searchParams.get('indicatorMonth');if(indicatorMonth)teamIndicatorMonth(indicatorMonth);const {action,data,rev}=await req.json();if(rev!==row.rev)return json({error:'Los datos cambiaron. Actualiza y vuelve a intentar.'},409);
-  const result=opsApply(s,action,data,opsActor(req,role));
+  const week=teamWeek(u.searchParams.get('week')),indicatorMonth=u.searchParams.get('indicatorMonth');if(indicatorMonth)teamIndicatorMonth(indicatorMonth);const {action,data,rev}=await req.json();const actor=opsActor(req,role);
+  // A retry after a lost connection must return the original committed operation
+  // even with an old revision. No second movement or revision is created.
+  const pharmacyAction=['pharmacySave','pharmacyReceiveBatch','stock','pharmacyPrnUse','pharmacyReplacement'].includes(action)&&['Administración','Encargada','Personal de farmacia'].includes(role);
+  const previous=pharmacyAction&&typeof data?.requestId==='string'&&(s.operations?.audit||[]).find(a=>a.requestId===data.requestId&&a.actor?.id===actor.id&&a.action===action);
+  if(previous){const summary=previous.summary;const visibleSummary=summary&&(role==='Administración'||summary.scope==='General'||opsResidents(s).some(r=>r.name===summary.resident));return json({id:previous.result,rev:row.rev,state:opsView(s,role,actor,week,indicatorMonth),summary:visibleSummary?summary:null,replayed:true});}
+  if(rev!==row.rev)return json({error:'Los datos cambiaron. Actualiza y vuelve a intentar.'},409);
+  const result=opsApply(s,action,data,actor);
   const saved=await db.prepare('UPDATE caja SET rev=rev+1,body=? WHERE id=1 AND rev=?').bind(JSON.stringify(s),rev).run();
   if(!saved.meta.changes)return json({error:'Los datos cambiaron. Actualiza y vuelve a intentar.'},409);
-  return json({id:result,rev:rev+1,state:opsView(s,role,opsActor(req,role),week,indicatorMonth)});
+  return json({id:result,rev:rev+1,state:opsView(s,role,actor,week,indicatorMonth),...(pharmacyAction?{summary:(s.operations?.audit||[]).find(a=>a.requestId===data.requestId&&a.actor?.id===actor.id&&a.action===action)?.summary||null}:{})});
  }
  if(path==='/api/ops/asset-photos'||path.startsWith('/api/ops/asset-photos/'))return await evidencePhotoRoute(req,env,s,row,db,u,role);
  if(path==='/api/ops/activity-photos'||path.startsWith('/api/ops/activity-photos/'))return await evidencePhotoRoute(req,env,s,row,db,u,role,true);

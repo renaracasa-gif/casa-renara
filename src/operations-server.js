@@ -125,7 +125,7 @@ function opsProjectionMovement(p,lot,delta,kind,use,at,quant){
 function opsStock(p,asOf=superNow()){
  const dateAt=opsStockAt(asOf),day=dateAt.slice(0,10),lots=(p.lots||[]).filter(l=>!l.voided),valid=lots.filter(l=>opsUsableLot(l,dateAt)),available=superRound(valid.reduce((n,l)=>n+l.quantity,0)),expired=superRound(lots.filter(l=>l.expiry&&l.expiry<day).reduce((n,l)=>n+l.quantity,0)),expiring=lots.filter(l=>l.quantity>0&&l.expiry&&l.expiry>=day&&l.expiry<=superDateAdd(day,30)).length;
  const r=p.regimen,prn=opsIsPRN(r),rule=opsInventoryRule(r),activeRegimen=!r||r.status==='Vigente'&&(!r.start||r.start<=day)&&(!r.end||r.end>=day),projection=p.projection?opsProjectTo(p,dateAt):null,review=!!projection?.reviewLots?.length,estimatedAvailable=!prn&&projection&&!review&&lots.length?superRound(valid.reduce((n,l)=>n+(projection.lots[l.id]??l.quantity),0)):null,effective=estimatedAvailable??available;
- const rate=prn?null:rule?superRound(rule.unitsPerDose*24/rule.intervalHours):p.dailyUse,days=!review&&rate>0&&activeRegimen?effective/rate:null;
+ const rate=prn?null:rule?superRound(rule.unitsPerDose*24/rule.intervalHours):p.dailyUse,days=lots.length&&!review&&rate>0&&activeRegimen?effective/rate:null;
  let estimatedEnd=days==null||days>3650?null:superDateAdd(day,Math.floor(days)),nextScheduled=null;
  if(rule&&r.status==='Vigente'&&(!r.end||r.end>=day)){
   const first=superTime(rule.firstAt),step=rule.intervalHours*3600000,next=first+Math.max(0,Math.floor((superTime(dateAt)-first)/step)+1)*step;
@@ -214,7 +214,7 @@ function opsView(s,role,actor={role},week,indicatorMonth){
  pharmacyReceipts:(o.pharmacyReceipts||[]).filter(r=>admin||r.scope==='General'||opsResidents(s).some(p=>p.name===r.resident)).slice(-100).map(r=>({id:r.id,scope:r.scope||'Residente',resident:r.resident,at:r.at,reason:r.reason,items:r.items,createdAt:r.createdAt,createdBy:r.createdBy?.email})),
  assets:(o.assets||[]).filter(a=>opsAssetVisible(s,a,admin,opsHouseholdAccess(s,actor))).map(a=>opsAssetView(s,a,admin)),assetResidents:(admin?(s.residents||[]):opsResidents(s)).map(r=>({name:r.name,active:opsResidents(s).some(x=>x.name===r.name)})),
  prnEvents:(o.stockEvents||[]).filter(e=>e.prn&&visiblePharmacy.some(p=>p.id===e.prn.recipientId)&&visiblePharmacy.some(p=>p.id===e.productId)).map(({cost,store,...e})=>e),
- stockEvents:full?(o.stockEvents||[]).filter(e=>admin||visiblePharmacy.some(p=>p.id===e.productId)).map(e=>{const {cost,store,...rest}=e;return admin?e:rest}):[],
+ stockEvents:(full||role==='Personal de farmacia')?(o.stockEvents||[]).filter(e=>admin||visiblePharmacy.some(p=>p.id===e.productId)).map(e=>{const {cost,store,...rest}=e;if(admin)return e;if(full)return rest;const {id,productId,lotId,kind,quantity,after,at}=rest;return {id,productId,lotId,kind,quantity,after,at}}):[],
  ...(admin?{access:o.access||[],audit:(o.audit||[]).slice(-100).reverse(),lists:(s.shoppingLists||[]).filter(l=>!l.template).map(l=>({id:l.id,name:superListTitle(l)}))}:{})};
 }
 function opsApply(s,action,d,actor){
@@ -348,16 +348,20 @@ function opsApply(s,action,d,actor){
   requireValue(Array.isArray(d.items)&&d.items.length>=1&&d.items.length<=20,'Registra de 1 a 20 medicamentos por recepción.');
   // Validate and apply to a private snapshot. No partial receipts or orphan
   // fichas survive a failed row; the enclosing HTTP write remains revision-checked.
-  const draft={...s,operations:structuredClone(o)},op=draft.operations,items=[];
+  const draft={...s,operations:structuredClone(o)},op=draft.operations,items=[],summary={scope,resident,created:0,received:0,counted:0,deferred:0,lines:[]};
   for(const [index,line] of d.items.entries()){
    try{
     requireValue(line&&typeof line==='object'&&!Array.isArray(line),'Datos inválidos.');
-    // As in the original Añadir ficha workflow, a new item can be registered
-    // without an initial stock movement. Existing items must receive a real entry.
-    const quantity=opsNumber(line.quantity,'Indica la cantidad realmente recibida.',{optional:!line.existingId});
-    requireValue(quantity===null||quantity>0,'La cantidad debe ser mayor que cero.');
+    // A blank quantity must never masquerade as a verified stock count.
+    // Older clients with a positive quantity still represent a real receipt.
+    const mode=line.stockMode??'entry';
+    requireValue(['entry','count','defer'].includes(mode),'Selecciona cómo registrar las existencias.');
+    requireValue(!line.existingId||mode==='entry','Para una ficha existente registra una entrada o utiliza Actualizar existencias.');
+    requireValue(line.quantity==null||typeof line.quantity==='number'||typeof line.quantity==='string'&&(line.quantity===''||line.quantity.trim()!==''),'Indica una cantidad numérica válida.');
+    const quantity=opsNumber(line.quantity,mode==='count'?'Indica las existencias físicas (pueden ser cero).':'Indica la cantidad realmente recibida (mayor que cero).',{optional:mode==='defer',zero:mode==='count'});
     const code=opsText(line.code,100),expiry=opsDate(line.expiry,true);
-    requireValue(quantity!==null||!code&&!expiry,'Indica la cantidad recibida para registrar el lote o la caducidad.');
+    requireValue(mode!=='defer'||quantity===null&&!code&&!expiry,'Para guardar sin conteo elimina la cantidad y los datos del lote.');
+    requireValue(mode!=='entry'||quantity>0,'La cantidad recibida debe ser mayor que cero.');
     let med;
     if(line.existingId){
      med=op.pharmacy.find(p=>p.id===line.existingId);
@@ -367,20 +371,22 @@ function opsApply(s,action,d,actor){
      // Never inherit an indication from another medication or resident.
      const fields=Object.fromEntries(['name','strength','unit','minimum','dailyUse','note','administrationMode','regimenStatus','dose','route','schedule','indication','source','start','end','frequencyHours','unitsPerDose','firstDoseDate','firstDoseTime'].filter(k=>Object.hasOwn(line,k)).map(k=>[k,line[k]]));
      const productId=opsApply(draft,'pharmacySave',{...fields,scope,resident,category:line.category??'Medicamento',requestId:crypto.randomUUID()},actor);
-     med=op.pharmacy.find(p=>p.id===productId);
+     med=op.pharmacy.find(p=>p.id===productId);summary.created++;
     }
-    if(quantity===null)continue;
+    summary.lines.push({productId:med.id,name:med.name,unit:med.unit,mode,quantity});
+    if(mode==='defer'){summary.deferred++;continue;}
+    if(mode==='count'){opsApply(draft,'stock',{id:med.id,kind:'Conteo físico',quantity,at,reason,code,expiry,requestId:crypto.randomUUID()},actor);summary.counted++;continue;}
     // Only combine positively identified, matching lots. Unknown lot numbers
     // remain separate even if their expiration date happens to match.
     const lot=code&&(med.lots||[]).find(l=>!l.voided&&l.code===code&&l.expiry===expiry);
     const eventId=opsApply(draft,'stock',{id:med.id,kind:'Entrada sin compra',quantity,at,reason,code,expiry,lotId:lot?.id||'',requestId:crypto.randomUUID()},actor);
     const event=op.stockEvents.find(e=>e.id===eventId);
     event.receiptBatchId=id;
-    items.push({productId:med.id,eventId,lotId:event.lotId,name:med.name,strength:med.strength,unit:med.unit,quantity,code,expiry});
+    items.push({productId:med.id,eventId,lotId:event.lotId,name:med.name,strength:med.strength,unit:med.unit,quantity,code,expiry});summary.received++;
    }catch(e){throw Error('Medicamento '+(index+1)+': '+e.message);}
   }
   if(items.length)(op.pharmacyReceipts??=[]).push({id,scope,resident,at,reason,items,...stamp});
-  op.audit.push({id:crypto.randomUUID(),requestId,action,result:id,actor,at:stamp.createdAt});
+  op.audit.push({id:crypto.randomUUID(),requestId,action,result:id,actor,at:stamp.createdAt,summary});
   s.operations=op;return id;
  }else if(action==='pharmacySave'){
   const old=d.id?find(o.pharmacy,d.id):null;
@@ -393,7 +399,7 @@ function opsApply(s,action,d,actor){
   requireValue(!o.pharmacy.some(p=>p!==old&&!p.archived&&p.scope===scope&&p.resident===resident&&normalized(p.name)===normalized(name)&&normalized(p.strength)===normalized(d.strength)),'Ya existe este producto en el inventario seleccionado.');
   const residentMedication=scope==='Residente'&&category==='Medicamento',administrationMode=residentMedication?(d.administrationMode??old?.regimen?.administrationMode??'Regular'):null;
   requireValue(!residentMedication||['Regular','PRN'].includes(administrationMode),'Selecciona la modalidad de administración.');
-  const values={scope,resident,category,name,strength:opsText(d.strength,100),unit,minimum:opsNumber(d.minimum??0,'Existencia mínima inválida.',{zero:true}),dailyUse:administrationMode==='PRN'?null:opsNumber(d.dailyUse,'Consumo diario inválido.',{optional:true}),note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
+  const values={scope,resident,category,name,strength:opsText(d.strength,100),unit,minimum:opsNumber(d.minimum??0,'Existencia mínima inválida.',{zero:true}),dailyUse:administrationMode==='PRN'?null:opsNumber(d.dailyUse,'Consumo diario inválido.',{optional:true,zero:true}),note:opsText(d.note),updatedAt:stamp.createdAt,updatedBy:actor.email};
   if(residentMedication){
    const regimen={administrationMode,indication:opsText(d.indication,500),dose:opsText(d.dose,200),route:opsText(d.route,100),schedule:opsText(d.schedule,300),source:opsText(d.source,200),start:opsDate(d.start,true),end:opsDate(d.end,true),status:d.regimenStatus||'Por confirmar'};
    requireValue(['Vigente','Suspendido','Por confirmar','Finalizado'].includes(regimen.status),'Revisa estado del tratamiento.');
@@ -469,14 +475,18 @@ function opsApply(s,action,d,actor){
   const p=find(o.pharmacy,d.id);requireValue(!p.archived&&opsVisiblePharmacy(s,p,admin),'Ficha no disponible.');
   requireValue(['Entrada por compra','Entrada sin compra','Salida','Conteo físico'].includes(d.kind),'Selecciona tipo de movimiento.');
   requireValue(admin||d.kind!=='Entrada por compra','Solo administración registra compras.');
+  requireValue(typeof d.quantity==='number'||typeof d.quantity==='string'&&d.quantity.trim()!=='','Indica una cantidad numérica válida.');
   const at=opsAt(d.at),quant=opsNumber(d.quantity,'Revisa la cantidad.',{zero:d.kind==='Conteo físico'}),reason=opsRequireText(d.reason,'Indica el motivo del movimiento.',300);
+  requireValue(d.kind==='Conteo físico'||quant>0,'La cantidad debe ser mayor que cero.');
   let lot=d.lotId?find(p.lots||[],d.lotId):null,delta;
-  if(d.kind.startsWith('Entrada')){
+  requireValue(!lot||!lot.voided,'Selecciona un lote activo.');
+  const firstCount=d.kind==='Conteo físico'&&!lot&&!(p.lots||[]).some(l=>!l.voided);
+  if(d.kind.startsWith('Entrada')||firstCount){
    const expiry=opsDate(d.expiry,true),code=opsText(d.code,100);
    if(lot)requireValue(lot.expiry===expiry&&lot.code===code,'Para otro lote o caducidad crea un lote nuevo.');
    else{lot={id:crypto.randomUUID(),code,expiry,quantity:0};(p.lots??=[]).push(lot)}
    delta=quant;
-  }else{requireValue(lot,'Selecciona lote.');delta=d.kind==='Conteo físico'?quant-lot.quantity:-quant;requireValue(lot.quantity+delta>=0,'La salida supera las existencias del lote.')}
+  }else{requireValue(lot,'Selecciona un lote existente. Si es una entrada nueva, utiliza Entrada sin compra.');delta=d.kind==='Conteo físico'?quant-lot.quantity:-quant;requireValue(lot.quantity+delta>=0,'La salida supera las existencias del lote.')}
   const use=d.kind==='Salida'&&opsMedicationCategory(p.category)==='Medicamento'&&d.use==='Consumo de medicamento'?'Consumo de medicamento':'Otra salida';
   const projected=opsProjectionMovement(p,lot,delta,d.kind,use,at,quant);
   lot.quantity=superRound(lot.quantity+delta);

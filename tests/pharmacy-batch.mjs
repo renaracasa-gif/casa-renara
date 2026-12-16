@@ -47,7 +47,7 @@ console.log('PASS medication receipt batch: five products, existing and new fich
 // flow: institutional medications/insumos, optional stock, and no resident.
 const generalBefore=JSON.parse(row.body);
 const general=await save(care,'pharmacyReceiveBatch',{scope:'General',resident:'',at,reason:'Recepción general ficticia',items:[
- {name:'Material institucional',category:'Insumos de enfermería',unit:'piezas',minimum:2},
+ {name:'Material institucional',category:'Insumos de enfermería',unit:'piezas',minimum:2,stockMode:'defer'},
  {name:'Medicamento institucional',category:'Medicamento',unit:'tabletas',minimum:1,quantity:5,code:'GENERAL',expiry}
 ]});
 assert.equal(general.status,200,await general.clone().text());
@@ -57,10 +57,47 @@ const inst=afterGeneral.operations.pharmacy.find(p=>p.name==='Medicamento instit
 assert.equal(afterGeneral.operations.stockEvents.length,generalBefore.operations.stockEvents.length+1);
 assert.equal(afterGeneral.operations.pharmacyReceipts.at(-1).scope,'General');assert.equal(afterGeneral.operations.pharmacyReceipts.at(-1).items.length,1);
 assert.equal((await general.json()).state.pharmacyReceipts.at(-1).scope,'General');
-const single=await save(manager,'pharmacyReceiveBatch',{scope:'Residente',resident:'Residente A',at,reason:'Registro nuevo',items:[{name:'Ficha sin stock',category:'Medicamento',unit:'tabletas',minimum:0,quantity:''}]});
+const single=await save(manager,'pharmacyReceiveBatch',{scope:'Residente',resident:'Residente A',at,reason:'Registro nuevo',items:[{name:'Ficha sin stock',category:'Medicamento',unit:'tabletas',minimum:0,quantity:'',stockMode:'defer'}]});
 assert.equal(single.status,200);const afterSingle=JSON.parse(row.body);assert.equal(afterSingle.operations.pharmacy.find(p=>p.name==='Ficha sin stock').lots.length,0);assert.equal(afterSingle.operations.pharmacyReceipts.length,afterGeneral.operations.pharmacyReceipts.length);
 const noPartial=row.body;
 assert.equal((await save(care,'pharmacyReceiveBatch',{scope:'General',at,reason:'Inválido',items:[{existingId,quantity:3}]})).status,400);assert.equal(row.body,noPartial);
 assert.equal((await save(care,'pharmacyReceiveBatch',{scope:'General',at,reason:'Inválido',items:[{existingId:inst.id}]})).status,400);assert.equal(row.body,noPartial);
 assert.equal((await save(care,'pharmacyReceiveBatch',{scope:'General',at,reason:'Inválido',items:[{name:'Lote sin cantidad',unit:'piezas',quantity:'',code:'L1'}]})).status,400);assert.equal(row.body,noPartial);
 console.log('PASS unified Añadir ficha: General and resident inventories, single or batch registration, new fichas without stock, actual receipt history only, ownership checks');
+
+// Unknown and observed zero are distinct; counts never create fictional receipts.
+const beforeCount=JSON.parse(row.body),beforeCountRev=row.rev;
+const countRequest={requestId:'first-count-batch',resident:'Residente A',at,reason:'Conteo físico ficticio',items:[
+ {name:'Conteo inicial positivo',unit:'tabletas',stockMode:'count',quantity:12.5,code:'L-C',expiry},
+ {name:'Conteo inicial cero',unit:'tabletas',stockMode:'count',quantity:0},
+ {name:'Pendiente de contar',unit:'tabletas',stockMode:'defer'},
+ {name:'Recepción real',unit:'tabletas',stockMode:'entry',quantity:4}
+]};
+for(const items of [[{name:'Cantidad omitida',unit:'tabletas'}],[{name:'Cantidad omitida',unit:'tabletas',stockMode:'count'}],[{name:'Sin conteo incorrecto',unit:'tabletas',stockMode:'defer',quantity:3}],[countRequest.items[0],{name:'Cantidad negativa',unit:'tabletas',stockMode:'count',quantity:-1}],[{existingId,stockMode:'count',quantity:2}]]){
+ const prior=row.body;const invalid=await save(care,'pharmacyReceiveBatch',{...countRequest,requestId:crypto.randomUUID(),items});
+ assert.equal(invalid.status,400,await invalid.text());assert.equal(row.body,prior);assert.equal(row.rev,beforeCountRev);
+}
+const countResult=await save(care,'pharmacyReceiveBatch',countRequest);
+assert.equal(countResult.status,200,await countResult.clone().text());const countResponse=await countResult.json();
+assert.equal(row.rev,beforeCountRev+1);
+assert.deepEqual([countResponse.summary.created,countResponse.summary.counted,countResponse.summary.deferred,countResponse.summary.received],[4,2,1,1]);
+const view=countResponse.state.pharmacy,positive=view.find(p=>p.name==='Conteo inicial positivo'),zero=view.find(p=>p.name==='Conteo inicial cero'),unknown=view.find(p=>p.name==='Pendiente de contar');
+assert.equal(positive.stock.available,12.5);assert.equal(positive.stock.status,'Disponible');assert.equal(zero.stock.available,0);assert.equal(zero.stock.status,'Agotado');assert.equal(unknown.stock.status,'Sin conteo');assert.equal(unknown.lots.length,0);
+const afterCount=JSON.parse(row.body);assert.equal(afterCount.operations.stockEvents.length,beforeCount.operations.stockEvents.length+3);
+assert.equal(afterCount.operations.pharmacyReceipts.length,beforeCount.operations.pharmacyReceipts.length+1);assert.equal(afterCount.operations.pharmacyReceipts.at(-1).items.length,1);
+assert.equal(countResponse.state.stockEvents.filter(e=>e.kind==='Conteo físico').length,2);
+assert.deepEqual(afterCount.records,records);
+// A stale retry returns the actual summary without mutating the revision or quantities.
+const replay=await save(care,'pharmacyReceiveBatch',countRequest,beforeCountRev);
+assert.equal(replay.status,200);const replayBody=await replay.json();assert.equal(replayBody.replayed,true);assert.deepEqual(replayBody.summary,countResponse.summary);assert.equal(row.rev,beforeCountRev+1);assert.deepEqual(JSON.parse(row.body),afterCount);
+// Initial counts also repair an existing ficha that has no lots without recording a purchase or an intake.
+const firstCount={requestId:'repair-old-ficha',id:otherId,kind:'Conteo físico',quantity:6,at,reason:'Existencia física verificada',code:'VERIFICADO',expiry};
+const oldRev=row.rev;const first=await save(care,'stock',firstCount);assert.equal(first.status,200,await first.clone().text());const firstResponse=await first.json();
+const repaired=firstResponse.state.pharmacy.find(p=>p.id===otherId);assert.equal(repaired.lots.length,1);assert.equal(repaired.stock.available,6);assert.equal(firstResponse.state.stockEvents.find(e=>e.id===firstResponse.id).kind,'Conteo físico');
+const firstReplay=await save(care,'stock',firstCount,oldRev);assert.equal(firstReplay.status,200);assert.equal((await firstReplay.json()).id,firstResponse.id);assert.equal(row.rev,oldRev+1);
+const prior=row.body;assert.equal((await save(care,'stock',{...firstCount,requestId:'second-no-lot',quantity:10})).status,400);assert.equal(row.body,prior);
+assert.equal((await save(team,'stock',{...firstCount,requestId:'denied-count'})).status,400);assert.equal(row.body,prior);
+assert.equal((await save(care,'stock',{...firstCount,requestId:'adjust-existing',lotId:repaired.lots[0].id,quantity:0})).status,200);
+assert.equal(JSON.parse(row.body).operations.pharmacy.find(p=>p.id===otherId).lots[0].quantity,0);
+assert.deepEqual(JSON.parse(row.body).records,records);
+console.log('PASS pharmacy reliability: explicit deferred vs verified zero, initial counts on existing and new fichas, receipt accounting, atomic errors, visible audit, stale retry idempotency');
