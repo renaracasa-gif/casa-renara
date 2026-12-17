@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import worker from '../dist/server/index.js';
+const day=new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+const at=new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date()).replace(' ','T');
+const owner='owner@example.test',care='care@example.test',team='team@example.test',unauthorized='other@example.test';
+let row={rev:0,body:JSON.stringify({records:[{id:'finance'}],residents:[{name:'Test',active:true}],staff:[],shifts:[],charges:[],operations:{access:[{email:care,role:'Personal de farmacia',name:'Test caregiver',active:true},{email:team,role:'Colaborador',name:'Test collaborator',active:true,medicationAdministration:true},{email:unauthorized,role:'Colaborador',active:true}],pharmacy:[],requests:[],stockEvents:[],audit:[]}})};
+const DB={prepare(sql){let args=[];return {bind(...a){args=a;return this},async first(){return row},async run(){if(sql.startsWith('UPDATE')&&row.rev===args[1]){row={rev:row.rev+1,body:args[0]};return {meta:{changes:1}}}return {meta:{changes:0}}}}}};
+const env={DB,RENARA_ADMIN_EMAIL:owner,ASSETS:{fetch(){return new Response('asset')}}};
+const call=(email,path,body)=>worker.fetch(new Request('https://renara.test'+path,{method:body?'POST':'GET',headers:{'oai-authenticated-user-id':'id-'+email,'oai-authenticated-user-email':email,origin:'https://renara.test','content-type':'application/json'},...(body?{body:JSON.stringify(body)}:{})}),env);
+const save=(email,action,data,rev=row.rev)=>call(email,'/api/ops/save',{rev,action,data:{requestId:crypto.randomUUID(),...data}});
+async function ok(r){assert.equal(r.status,200,await r.clone().text());return r.json()}
+const med={scope:'Residente',resident:'Test',category:'Medicamento',name:'Medication X',strength:'Test',unit:'tabletas',minimum:1,administrationMode:'Regular',regimenStatus:'Vigente',dose:'1/4 tableta',route:'Oral',source:'Test prescriber',indication:'Test indication',frequencyHours:4,unitsPerDose:'1/4',firstDoseDate:day,firstDoseTime:'00:00'};
+const result=await ok(await save(care,'pharmacySave',med)),id=result.id;
+const count=await ok(await save(care,'stock',{id,kind:'Conteo físico',quantity:10,at,reason:'Conteo'}));
+const p=count.state.pharmacy.find(p=>p.id===id),lotId=p.lots[0].id;
+assert.equal(p.stock.available,10);assert.equal(p.stock.estimatedAvailable,null);assert.equal(p.regimen.inventorySchedule.unitsPerDose,0.25);
+const view=await ok(await call(team,'/api/ops/state'));assert.equal(view.state.canAdminister,true);assert.equal(view.state.scheduled.length,6);
+const slots=view.state.scheduled.map(x=>x.scheduledAt),base={id,expectedVersion:p.updatedAt,at};
+assert.equal((await save(unauthorized,'pharmacyAdministration',{...base,scheduledAt:slots[0],outcome:'given',lotId})).status,400);
+assert.equal((await save(team,'stock',{id,kind:'Conteo físico',quantity:500,lotId,at,reason:'test'})).status,400);
+const omit=await ok(await save(team,'pharmacyAdministration',{...base,scheduledAt:slots[0],outcome:'omitted',reason:'Rechazó'}));assert.equal(omit.state.pharmacy[0].stock.available,10);
+const given={...base,scheduledAt:slots[1],outcome:'given',lotId,requestId:'given-once'};
+const priorRev=row.rev;const givenResult=await ok(await save(team,'pharmacyAdministration',given));assert.equal(givenResult.state.pharmacy[0].stock.available,9.75);
+const retry=await ok(await save(team,'pharmacyAdministration',given,priorRev));assert.equal(retry.id,givenResult.id);assert.equal(retry.state.pharmacy[0].stock.available,9.75);
+assert.equal((await save(care,'pharmacyAdministration',{...given,requestId:'duplicate'})).status,400);
+assert.equal((await save(team,'pharmacyAdministration',{...base,scheduledAt:slots[2],outcome:'changed',quantity:'1/2',lotId,reason:'Changed'})).status,400);
+const change=await ok(await save(team,'pharmacyAdministration',{...base,scheduledAt:slots[2],outcome:'changed',quantity:'1/2',lotId,reason:'Changed',reference:'Test prescriber'}));assert.equal(change.state.pharmacy[0].stock.available,9.25);assert.equal(change.state.pharmacy[0].regimen.inventorySchedule.unitsPerDose,0.25);
+const reconciled=await ok(await save(team,'pharmacyAdministration',{...base,scheduledAt:slots[3],outcome:'given',reconcile:true}));assert.equal(reconciled.state.pharmacy[0].stock.available,9.25);assert.equal(reconciled.state.pharmacy[0].stock.projectionReview,true);
+assert.equal((await save(team,'pharmacyAdministration',{...base,scheduledAt:slots[4],outcome:'given',lotId})).status,400);
+const recount=await ok(await save(care,'stock',{id,lotId,kind:'Conteo físico',quantity:9,at,reason:'Conteo actualizado'}));assert.equal(recount.state.pharmacy[0].stock.projectionReview,false);
+const raw=JSON.parse(row.body);assert.equal(raw.operations.administrations.length,4);assert.equal(raw.records.length,1);assert.equal(raw.operations.stockEvents.filter(e=>e.administrationId).length,2);
+// Old projected inventory is not truth: require a count and preserve old projection.
+const old=structuredClone(raw);const legacy=old.operations.pharmacy[0];delete legacy.manualAdministration;legacy.projection={at:at,startedAt:at,lots:{[lotId]:5},credit:0,reviewLots:[]};row.body=JSON.stringify(old);
+const migratedView=await ok(await call(care,'/api/ops/state'));assert.equal(migratedView.state.pharmacy[0].stock.available,9);assert.equal(migratedView.state.pharmacy[0].stock.estimatedAvailable,null);assert.equal(migratedView.state.pharmacy[0].stock.projectionReview,true);
+const newCount=await ok(await save(care,'stock',{id,lotId,kind:'Conteo físico',quantity:8,at,reason:'Conciliado'}));assert.equal(newCount.state.pharmacy[0].stock.available,8);assert.equal(newCount.state.pharmacy[0].stock.projectionReview,false);assert.equal(JSON.parse(row.body).operations.pharmacy[0].previousProjection.lots[lotId],5);
+console.log('PASS daily medication administration: manual inventory, fractions, authorized users, no duplicate, omissions and changes, audit and legacy reconciliation.');

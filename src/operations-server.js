@@ -93,7 +93,43 @@ function opsProjectTo(p,asOf){
  return next;
 }
 // Reconcile real movements without ever fabricating an administration record.
+// Scheduled treatment is an agenda, never evidence of administration.
+// Preserve previous estimates for audit; old balances need a new physical count.
+function opsManualize(p){
+ if(p.manualAdministration||(!opsInventoryRule(p.regimen)&&!p.projection))return p;
+ p.manualAdministration=true;
+ if(p.projection){p.previousProjection=p.projection;delete p.projection;
+  p.manualReviewLots=(p.lots||[]).filter(l=>!l.voided).map(l=>l.id);
+ }
+ return p;
+}
+function opsManualReview(p){return !!p.manualReviewLots?.length||!!p.manualUnknownCount}
+function opsPharmacyDisplay(p){return opsManualize({...p})}
+function opsDoseQuantity(v,label){
+ if(typeof v==='string'){
+  const m=/^(?:(\d+)\s+)?(\d+)\s*\/\s*(\d+)$/.exec(v.trim());
+  if(m){requireValue(Number(m[3])>0,label);v=Number(m[1]||0)+Number(m[2])/Number(m[3]);}
+  else v=v.trim().replace(',','.');
+ }
+ return opsNumber(v,label);
+}
+function opsDailySlots(p,day){
+ const r=p.regimen,rule=opsInventoryRule(r);
+ if(p.archived||p.scope!=='Residente'||opsMedicationCategory(p.category)!=='Medicamento'||!rule||r.status!=='Vigente'||r.start&&r.start>day||r.end&&r.end<day)return [];
+ const first=superTime(rule.firstAt),step=rule.intervalHours*3600000,start=superTime(day+'T00:00'),end=start+86400000;
+ if(!Number.isFinite(first)||!Number.isFinite(step)||step<=0||rule.unitsPerDose<=0)return [];
+ const slots=[];for(let t=first+Math.max(0,Math.ceil((start-first)/step))*step;t<end;t+=step)slots.push(new Date(t).toISOString().slice(0,16));
+ return slots;
+}
+function opsCanAdminister(s,actor){
+ return ['Administración','Encargada','Personal de farmacia'].includes(actor.role)||actor.role==='Colaborador'&&(s.operations?.access||[]).some(a=>a.active&&a.email===actor.email&&a.medicationAdministration===true);
+}
+function opsDailyView(s,actor,pharmacy){
+ const day=superNow().slice(0,10),events=(s.operations?.administrations||[]).filter(e=>pharmacy.some(p=>p.id===e.productId));
+ return {day,administrations:events,scheduled:pharmacy.flatMap(p=>opsDailySlots(p,day).map(scheduledAt=>({productId:p.id,scheduledAt})))};
+}
 function opsProjectionMovement(p,lot,delta,kind,use,at,quant){
+ if(p.manualAdministration)return null;
  if(!p.projection&&!opsInventoryRule(p.regimen))return null;
  if(!p.projection&&p.regimen?.status!=='Vigente')return null;
  const late=!!p.projection&&at<p.projection.at,when=late?p.projection.at:at,projected=opsProjectTo(p,when),before=projected.lots[lot.id]??lot.quantity;
@@ -124,6 +160,10 @@ function opsProjectionMovement(p,lot,delta,kind,use,at,quant){
 }
 function opsStock(p,asOf=superNow()){
  const dateAt=opsStockAt(asOf),day=dateAt.slice(0,10),lots=(p.lots||[]).filter(l=>!l.voided),valid=lots.filter(l=>opsUsableLot(l,dateAt)),available=superRound(valid.reduce((n,l)=>n+l.quantity,0)),expired=superRound(lots.filter(l=>l.expiry&&l.expiry<day).reduce((n,l)=>n+l.quantity,0)),expiring=lots.filter(l=>l.quantity>0&&l.expiry&&l.expiry>=day&&l.expiry<=superDateAdd(day,30)).length;
+ if(p.manualAdministration){
+  const r=p.regimen,rule=opsInventoryRule(r),active=r?.status==='Vigente'&&(!r.start||r.start<=day)&&(!r.end||r.end>=day),rate=active&&rule?superRound(rule.unitsPerDose*24/rule.intervalHours):null,review=opsManualReview(p),days=lots.length&&!review&&rate>0?available/rate:null;
+  return {available,estimatedAvailable:null,expired,expiring,days,estimatedEnd:days!=null&&days<=3650?superDateAdd(day,Math.floor(days)):null,nextScheduled:null,dailyUse:rate,projectionAt:null,projectionReview:review,reviewLots:p.manualReviewLots||[],status:!lots.length?'Sin conteo':review?'Por confirmar':available<=0?'Agotado':available<=p.minimum?'Por agotarse':'Disponible'};
+ }
  const r=p.regimen,prn=opsIsPRN(r),rule=opsInventoryRule(r),activeRegimen=!r||r.status==='Vigente'&&(!r.start||r.start<=day)&&(!r.end||r.end>=day),projection=p.projection?opsProjectTo(p,dateAt):null,review=!!projection?.reviewLots?.length,estimatedAvailable=!prn&&projection&&!review&&lots.length?superRound(valid.reduce((n,l)=>n+(projection.lots[l.id]??l.quantity),0)):null,effective=estimatedAvailable??available;
  const rate=prn?null:rule?superRound(rule.unitsPerDose*24/rule.intervalHours):p.dailyUse,days=lots.length&&!review&&rate>0&&activeRegimen?effective/rate:null;
  let estimatedEnd=days==null||days>3650?null:superDateAdd(day,Math.floor(days)),nextScheduled=null;
@@ -203,14 +243,17 @@ function opsPantryView(s,p,actor,key='pantry'){
 function opsView(s,role,actor={role},week,indicatorMonth){
  const o=s.operations||{},admin=role==='Administración',manager=role==='Encargada',full=admin||manager;
  if(role==='Personal de cocina')return {role,team:{me:{position:'Cocina'}},requests:[],menus:[],products:opsPantryCatalog(s).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})),residents:[],pharmacy:[],pharmacyReceipts:[],assets:[],assetResidents:[],stockEvents:[],prnEvents:[],pantry:(o.pantry||[]).filter(p=>!p.archived).map(p=>opsPantryView(s,p,actor)),cleaning:[]};
- const team=teamView(s,actor,week,indicatorMonth);if(role==='Colaborador')return {role,team,requests:[],menus:[],products:[],residents:[],pharmacy:[],pharmacyReceipts:[],assets:[],assetResidents:[],stockEvents:[],prnEvents:[],pantry:[],cleaning:[]};
- const visiblePharmacy=(o.pharmacy||[]).filter(p=>opsVisiblePharmacy(s,p,admin));
+ const team=teamView(s,actor,week,indicatorMonth),canAdminister=opsCanAdminister(s,actor);
+ const visiblePharmacy=(o.pharmacy||[]).filter(p=>opsVisiblePharmacy(s,p,admin)).map(opsPharmacyDisplay);
+ const dailyPharmacy=visiblePharmacy.filter(p=>p.scope==='Residente'&&!p.archived&&opsMedicationCategory(p.category)==='Medicamento'&&opsResidents(s).some(r=>r.name===p.resident));
+ const safePharmacy=p=>({id:p.id,scope:p.scope,resident:p.resident,category:opsMedicationCategory(p.category),name:p.name,strength:p.strength,unit:p.unit,minimum:p.minimum,dailyUse:p.dailyUse,regimen:p.regimen,note:p.note,lots:p.lots,stock:opsStock(p),updatedAt:p.updatedAt||''});
+ if(role==='Colaborador')return {role,team,canAdminister,requests:[],menus:[],products:[],residents:canAdminister?opsResidents(s):[],pharmacy:canAdminister?dailyPharmacy.map(p=>{const {note,...view}=safePharmacy(p);return view;}):[],...(canAdminister?opsDailyView(s,actor,dailyPharmacy):{}),pharmacyReceipts:[],assets:[],assetResidents:[],stockEvents:[],prnEvents:[],pantry:[],cleaning:[]};
  const requests=(o.requests||[]).filter(r=>(full||opsIsPharmacy(r))&&(admin||!r.pharmacyId||visiblePharmacy.some(p=>p.id===r.pharmacyId))).map(r=>{
   const v={id:r.id,type:r.type,category:r.category,product:r.product,productId:r.productId,pharmacyId:r.pharmacyId,pantryId:r.pantryId,quantity:r.quantity,unit:r.unit,replacement:r.replacement,at:r.at,reason:r.reason,note:r.note,status:r.status,createdBy:r.createdBy?.email,createdAt:r.createdAt,decision:r.decision,decidedAt:r.decidedAt,pantryReceipt:r.pantryReceipt?{pantryId:r.pantryReceipt.pantryId,inventory:r.pantryReceipt.inventory||'Despensa',mode:r.pantryReceipt.mode,quantity:r.pantryReceipt.quantity,unit:r.pantryReceipt.unit,before:r.pantryReceipt.before,after:r.pantryReceipt.after,at:r.pantryReceipt.at}:null,addedToList:!!r.listId,depletionRecorded:!!r.depletionId,canCancel:opsCanCancelRequest(r,actor),cancelReason:r.cancelReason,cancelledAt:r.cancelledAt,cancelledBy:r.cancelledBy};
   if(admin&&r.type==='Desperdicio'&&r.productId&&r.quantity!=null){const p=(s.superProducts||[]).find(p=>p.id===r.productId),st=p&&superStats(s,p);if(st?.price!=null&&p.unit===r.unit)v.estimatedCost=centsRound(st.price*r.quantity)}return v;
  });
- return {role,team,householdAssets:opsHouseholdAccess(s,actor),requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p,actor)):[],cleaning:full?(o.cleaning||[]).map(p=>opsPantryView(s,p,actor,'cleaning')):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
- pharmacy:visiblePharmacy.map(p=>admin?{...p,category:opsMedicationCategory(p.category),stock:opsStock(p)}:{id:p.id,scope:p.scope,resident:p.resident,category:opsMedicationCategory(p.category),name:p.name,strength:p.strength,unit:p.unit,minimum:p.minimum,dailyUse:p.dailyUse,regimen:p.regimen,note:p.note,lots:p.lots,stock:opsStock(p)}),
+ return {role,team,canAdminister,...opsDailyView(s,actor,dailyPharmacy),householdAssets:opsHouseholdAccess(s,actor),requests,pantry:full?(o.pantry||[]).map(p=>opsPantryView(s,p,actor)):[],cleaning:full?(o.cleaning||[]).map(p=>opsPantryView(s,p,actor,'cleaning')):[],menus:full?(o.menus||[]):[],products:full?(s.superProducts||[]).filter(p=>!['Material de enfermería','Mobiliario y equipamiento'].includes(p.category)).map(p=>({id:p.id,name:p.name,category:p.category,unit:p.unit})):[],residents:opsResidents(s),
+ pharmacy:visiblePharmacy.map(p=>admin?{...p,category:opsMedicationCategory(p.category),stock:opsStock(p)}:safePharmacy(p)),
  pharmacyReceipts:(o.pharmacyReceipts||[]).filter(r=>admin||r.scope==='General'||opsResidents(s).some(p=>p.name===r.resident)).slice(-100).map(r=>({id:r.id,scope:r.scope||'Residente',resident:r.resident,at:r.at,reason:r.reason,items:r.items,createdAt:r.createdAt,createdBy:r.createdBy?.email})),
  assets:(o.assets||[]).filter(a=>opsAssetVisible(s,a,admin,opsHouseholdAccess(s,actor))).map(a=>opsAssetView(s,a,admin)),assetResidents:(admin?(s.residents||[]):opsResidents(s)).map(r=>({name:r.name,active:opsResidents(s).some(x=>x.name===r.name)})),
  prnEvents:(o.stockEvents||[]).filter(e=>e.prn&&visiblePharmacy.some(p=>p.id===e.prn.recipientId)&&visiblePharmacy.some(p=>p.id===e.productId)).map(({cost,store,...e})=>e),
@@ -232,7 +275,8 @@ function opsApply(s,action,d,actor){
   // A roster approval may replace the state via an atomic clone.
   const current=opsData(s);current.audit.push({id:crypto.randomUUID(),requestId,action,result,actor,at:stamp.createdAt});return result;
  }
- requireValue(role!=='Colaborador','Acceso restringido al espacio de equipo.');
+ requireValue(role!=='Colaborador'||action==='pharmacyAdministration'&&opsCanAdminister(s,actor),'Acceso restringido al espacio de equipo.');
+ if(['pharmacySave','pharmacyReceiveBatch','stock','pharmacyPrnUse','pharmacyReplacement','pharmacyAdministration'].includes(action))for(const p of o.pharmacy||[])opsManualize(p);
  if(action==='pantrySave'){
   requireValue(full||kitchen,'Acceso restringido a inventario.');
   const key=opsInventoryKey(d.inventory),pantry=o[key]||[],old=d.id?find(pantry,d.id):null;
@@ -394,8 +438,9 @@ function opsApply(s,action,d,actor){
   const scope=d.scope,category=opsMedicationCategory(d.category);requireValue(['General','Residente'].includes(scope)&&opsMedicationCategories.includes(category),'Selecciona inventario y categoría.');
   const resident=scope==='Residente'?opsRequireText(d.resident,'Selecciona residente.'):'';requireValue(scope==='General'||opsResidents(s).some(r=>r.name===resident)||old?.resident===resident,'Residente no disponible.');
   const name=opsRequireText(d.name,'Escribe el medicamento o insumo.'),unit=opsRequireText(d.unit,'Indica unidad de inventario.',40);
+  requireValue(!/^\d+(?:[.,]\d+)?$/.test(unit)||old?.unit===unit,'Indica una unidad de inventario (tabletas, cápsulas, ml, piezas), no un número.');
   if(old&&(o.requests||[]).some(x=>x.replacement&&x.status!=='Atendida'&&(x.replacement.ownerId===old.id||x.replacement.recipientId===old.id)))requireValue(old.scope===scope&&old.resident===resident&&old.unit===unit&&old.name===name&&old.strength===opsText(d.strength,100),'Hay una reposición pendiente: no cambies la identidad del medicamento.');
-  if(old&&old.lots?.length)requireValue(old.scope===scope&&old.resident===resident&&old.unit===unit,'No cambies propietario o unidad de un producto con existencias. Crea su ficha correcta.');
+  if(old&&old.lots?.length)requireValue(old.scope===scope&&old.resident===resident&&(old.unit===unit||/^\d+(?:[.,]\d+)?$/.test(old.unit)&&/^(tabletas?|cápsulas?|ml|piezas?)$/i.test(unit)),'No cambies propietario o unidad de un producto con existencias. Crea su ficha correcta.');
   requireValue(!o.pharmacy.some(p=>p!==old&&!p.archived&&p.scope===scope&&p.resident===resident&&normalized(p.name)===normalized(name)&&normalized(p.strength)===normalized(d.strength)),'Ya existe este producto en el inventario seleccionado.');
   const residentMedication=scope==='Residente'&&category==='Medicamento',administrationMode=residentMedication?(d.administrationMode??old?.regimen?.administrationMode??'Regular'):null;
   requireValue(!residentMedication||['Regular','PRN'].includes(administrationMode),'Selecciona la modalidad de administración.');
@@ -407,7 +452,7 @@ function opsApply(s,action,d,actor){
    const frequency=d.frequencyHours===undefined?old?.regimen?.inventorySchedule?.intervalHours:d.frequencyHours;
    if(administrationMode!=='PRN'&&frequency!==undefined&&frequency!==null&&frequency!==''){
     const intervalHours=Number(frequency);requireValue(opsScheduleIntervals.includes(intervalHours),'Selecciona una frecuencia programada válida.');
-    const unitsPerDose=opsNumber(d.unitsPerDose??old?.regimen?.inventorySchedule?.unitsPerDose,'Indica la cantidad de unidades por toma.');requireValue(unitsPerDose>0,'La cantidad por toma debe ser mayor que cero.');
+    const unitsPerDose=opsDoseQuantity(d.unitsPerDose??old?.regimen?.inventorySchedule?.unitsPerDose,'Indica la cantidad de unidades por toma.');requireValue(unitsPerDose>0,'La cantidad por toma debe ser mayor que cero.');
     const firstAt=d.firstDoseDate!==undefined||d.firstDoseTime!==undefined?opsScheduleAt(d.firstDoseDate,d.firstDoseTime):old?.regimen?.inventorySchedule?.firstAt;
     requireValue(firstAt&&(!regimen.start||firstAt.slice(0,10)>=regimen.start)&&(!regimen.end||firstAt.slice(0,10)<=regimen.end),'La primera toma debe estar dentro de la vigencia del tratamiento.');
     regimen.inventorySchedule={intervalHours,unitsPerDose,firstAt};
@@ -423,18 +468,37 @@ function opsApply(s,action,d,actor){
    if(regimen.status!=='Vigente')values.dailyUse=null;
    values.regimen=regimen;
   }else values.regimen=null;
-  // A change of plan takes effect for projections from the moment it is saved;
-  // previously expected consumption is retained until the stock is counted.
-  if(old?.projection){values.projection=opsProjectTo(old,superNow());if(JSON.stringify(old.regimen?.inventorySchedule)!==JSON.stringify(values.regimen?.inventorySchedule)||old.regimen?.status!==values.regimen?.status||old.regimen?.start!==values.regimen?.start||old.regimen?.end!==values.regimen?.end)values.projection.credit=0;}
-  else if(values.regimen?.status==='Vigente'&&opsInventoryRule(values.regimen)&&old?.lots?.length)values.projection=opsNewProjection(old,superNow());
-  // Switching to PRN stops future projections; any previously estimated difference
-  // must be reconciled by a real physical count, never by inventing consumption.
-  if(opsIsPRN(values.regimen)&&values.projection&&!opsIsPRN(old?.regimen)){
-   const pending=(old.lots||[]).filter(l=>!l.voided&&Math.abs(l.quantity-(values.projection.lots[l.id]??l.quantity))>0.000001).map(l=>l.id);
-   values.projection.reviewLots=[...new Set([...(values.projection.reviewLots||[]),...pending])];values.projection.credit=0;
-  }
+  // A new plan only changes future agenda entries. Existing administration history is immutable.
+  if(opsInventoryRule(values.regimen)||old?.manualAdministration)values.manualAdministration=true;
   if(old){old.history??=[];old.history.push({before:{...old,history:undefined,lots:undefined},at:stamp.createdAt,by:actor.email});Object.assign(old,values);result=old.id}
   else o.pharmacy.push({id,...values,lots:[],...stamp});
+ }else if(action==='pharmacyAdministration'){
+  requireValue(opsCanAdminister(s,actor),'No tienes permiso para registrar tomas.');
+  const p=find(o.pharmacy,d.id),r=p.regimen,rule=opsInventoryRule(r),day=superNow().slice(0,10);
+  requireValue(opsResidents(s).some(x=>x.name===p.resident)&&opsDailySlots(p,day).includes(d.scheduledAt),'La toma no corresponde a la agenda vigente de hoy.');
+  requireValue((p.updatedAt||'')===(d.expectedVersion||''),'La indicación cambió. Cierra el formulario y verifica el tratamiento vigente.');
+  const history=o.administrations??=[];
+  requireValue(!history.some(e=>e.productId===p.id&&e.scheduledAt===d.scheduledAt),'Esta toma ya se registró. Revisa el historial antes de administrar otra dosis.');
+  requireValue(['given','omitted','changed'].includes(d.outcome),'Selecciona el resultado de la toma.');
+  const at=opsAt(d.at),reason=opsText(d.reason,500),reference=opsText(d.reference,300),given=d.outcome!=='omitted';
+  requireValue(at.slice(0,10)===day,'La administración debe corresponder al día de hoy.');
+  requireValue(d.outcome!=='omitted'||d.scheduledAt<=at,'No marques una toma como omitida antes de su hora programada.');
+  requireValue(d.outcome==='given'||reason,'Indica qué ocurrió o por qué no se administró.');
+  requireValue(d.outcome!=='changed'||reference,'Documenta la indicación clínica autorizada para el cambio de dosis.');
+  const quantity=given?(d.outcome==='changed'?opsDoseQuantity(d.quantity,'Indica la cantidad efectivamente administrada.'):rule.unitsPerDose):0;
+  const lots=(p.lots||[]).filter(l=>!l.voided),lot=given?lots.find(l=>l.id===d.lotId):null;
+  let inventory='Sin movimiento',stockEventId='';
+  if(given){
+   if(lot){
+    requireValue(p.unit&&!/^\d+(?:[.,]\d+)?$/.test(String(p.unit).trim())&&!opsManualReview(p)&&opsUsableLot(lot,at)&&quantity<=lot.quantity,'No se puede descontar del lote. Verifica el conteo físico o registra la toma con existencias por conciliar.');
+    lot.quantity=superRound(lot.quantity-quantity);stockEventId=crypto.randomUUID();inventory='Descontado';
+    o.stockEvents.push({id:stockEventId,productId:p.id,lotId:lot.id,kind:'Salida',delta:-quantity,quantity,at,reason:'Administración programada confirmada',after:lot.quantity,use:'Consumo de medicamento',administrationId:id,...stamp});
+   }else{
+    requireValue(d.reconcile===true,'Selecciona el lote utilizado o confirma que hay que revisar existencias.');
+    p.manualReviewLots=lots.map(l=>l.id);p.manualUnknownCount=!lots.length;inventory='Pendiente de conteo';
+   }
+  }
+  history.push({id,productId:p.id,resident:p.resident,medication:p.name,strength:p.strength,unit:p.unit,scheduledAt:d.scheduledAt,at,outcome:d.outcome,quantity,plannedQuantity:rule.unitsPerDose,dose:r.dose,route:r.route,reason,reference,inventory,stockEventId,by:actor.email,byName:teamIdentity(s,actor).name,...stamp});
  }else if(action==='pharmacyPrnUse'){
   const recipient=find(o.pharmacy,d.id),source=find(o.pharmacy,d.sourceId||d.id),r=recipient.regimen;
   const eligible=p=>!p.archived&&p.scope==='Residente'&&opsMedicationCategory(p.category)==='Medicamento'&&opsResidents(s).some(x=>x.name===p.resident);
@@ -491,6 +555,7 @@ function opsApply(s,action,d,actor){
   const projected=opsProjectionMovement(p,lot,delta,d.kind,use,at,quant);
   lot.quantity=superRound(lot.quantity+delta);
   if(projected)p.projection=projected;
+  if(p.manualAdministration&&d.kind==='Conteo físico'){p.manualReviewLots=(p.manualReviewLots||[]).filter(l=>l!==lot.id);if(!(p.manualReviewLots||[]).length)p.manualUnknownCount=false;}
   const event={id,productId:p.id,lotId:lot.id,kind:d.kind,delta,quantity:quant,at,reason,after:lot.quantity,...(d.kind==='Salida'?{use}:{}),...stamp};
   if(admin&&d.kind==='Entrada por compra'){event.cost=opsNumber(d.cost,'Importe inválido.',{optional:true,zero:true});event.store=opsText(d.store,200)}
   o.stockEvents.push(event);
@@ -499,6 +564,7 @@ function opsApply(s,action,d,actor){
   requireValue(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)&&email!==actor.email,'Indica un correo válido diferente al de administración.');
   requireValue(opsRoles.includes(d.role),'Rol inválido.');const old=o.access.find(x=>x.email===email),values={email,name:opsRequireText(d.name,'Indica el nombre.'),role:d.role,active:d.active===true,updatedAt:stamp.createdAt,updatedBy:actor.email};
   if(d.position!==undefined)values.position=opsText(d.position,100);
+  if(d.medicationAdministration!==undefined){requireValue(typeof d.medicationAdministration==='boolean','Permiso de tomas inválido.');values.medicationAdministration=d.medicationAdministration;}
   if(d.householdAssets!==undefined){requireValue(typeof d.householdAssets==='boolean','Permiso de bienes inválido.');values.householdAssets=d.householdAssets;}
   if(d.staffName!==undefined){const selected=opsText(d.staffName,200);if(selected==='__auto__'){if(old)delete old.staffName;}else{requireValue(!selected||teamStaff(s).some(p=>rosterSamePerson(s,p,selected)),'Selecciona un colaborador activo.');requireValue(!selected||!o.access.some(a=>a!==old&&a.active&&a.staffName&&rosterSamePerson(s,a.staffName,selected)),'Esa ficha ya está vinculada a otra cuenta.');values.staffName=selected;}}
   if(old){Object.assign(old,values);result=old.id}else o.access.push({id,...values,...stamp});
