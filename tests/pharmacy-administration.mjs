@@ -33,4 +33,9 @@ const raw=JSON.parse(row.body);assert.equal(raw.operations.administrations.lengt
 const old=structuredClone(raw);const legacy=old.operations.pharmacy[0];delete legacy.manualAdministration;legacy.projection={at:at,startedAt:at,lots:{[lotId]:5},credit:0,reviewLots:[]};row.body=JSON.stringify(old);
 const migratedView=await ok(await call(care,'/api/ops/state'));assert.equal(migratedView.state.pharmacy[0].stock.available,9);assert.equal(migratedView.state.pharmacy[0].stock.estimatedAvailable,null);assert.equal(migratedView.state.pharmacy[0].stock.projectionReview,true);
 const newCount=await ok(await save(care,'stock',{id,lotId,kind:'Conteo físico',quantity:8,at,reason:'Conciliado'}));assert.equal(newCount.state.pharmacy[0].stock.available,8);assert.equal(newCount.state.pharmacy[0].stock.projectionReview,false);assert.equal(JSON.parse(row.body).operations.pharmacy[0].previousProjection.lots[lotId],5);
+// Numeric units are not physical quantities. No inventory movement until corrected.
+const invalid=JSON.parse(row.body);const bad=invalid.operations.pharmacy[0];bad.unit='29';row.body=JSON.stringify(invalid);
+assert.equal((await save(care,'stock',{id,lotId,kind:'Conteo físico',quantity:29,at,reason:'Incorrecto'})).status,400);
+const fixed=await ok(await save(care,'pharmacySave',{...med,id,unit:'tabletas'}));assert.equal(fixed.state.pharmacy[0].stock.available,8);assert.equal(fixed.state.pharmacy[0].stock.projectionReview,true);
+const verified=await ok(await save(care,'stock',{id,lotId,kind:'Conteo físico',quantity:'7 3/4',at,reason:'Conteo real'}));assert.equal(verified.state.pharmacy[0].stock.available,7.75);assert.equal(verified.state.pharmacy[0].stock.projectionReview,false);
 console.log('PASS daily medication administration: manual inventory, fractions, authorized users, no duplicate, omissions and changes, audit and legacy reconciliation.');

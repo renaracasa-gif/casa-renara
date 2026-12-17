@@ -105,13 +105,15 @@ function opsManualize(p){
 }
 function opsManualReview(p){return !!p.manualReviewLots?.length||!!p.manualUnknownCount}
 function opsPharmacyDisplay(p){return opsManualize({...p})}
-function opsDoseQuantity(v,label){
+const opsInvalidPhUnit=u=>!u||/^\d+(?:[.,]\d+)?$/.test(String(u).trim());
+function opsDoseQuantity(v,label,options={}){
+ requireValue(v==null||typeof v==='string'||typeof v==='number',label);
  if(typeof v==='string'){
   const m=/^(?:(\d+)\s+)?(\d+)\s*\/\s*(\d+)$/.exec(v.trim());
   if(m){requireValue(Number(m[3])>0,label);v=Number(m[1]||0)+Number(m[2])/Number(m[3]);}
   else v=v.trim().replace(',','.');
  }
- return opsNumber(v,label);
+ return opsNumber(v,label,options);
 }
 function opsDailySlots(p,day){
  const r=p.regimen,rule=opsInventoryRule(r);
@@ -402,7 +404,7 @@ function opsApply(s,action,d,actor){
     requireValue(['entry','count','defer'].includes(mode),'Selecciona cómo registrar las existencias.');
     requireValue(!line.existingId||mode==='entry','Para una ficha existente registra una entrada o utiliza Actualizar existencias.');
     requireValue(line.quantity==null||typeof line.quantity==='number'||typeof line.quantity==='string'&&(line.quantity===''||line.quantity.trim()!==''),'Indica una cantidad numérica válida.');
-    const quantity=opsNumber(line.quantity,mode==='count'?'Indica las existencias físicas (pueden ser cero).':'Indica la cantidad realmente recibida (mayor que cero).',{optional:mode==='defer',zero:mode==='count'});
+    const quantity=opsDoseQuantity(line.quantity,mode==='count'?'Indica las existencias físicas (pueden ser cero).':'Indica la cantidad realmente recibida (mayor que cero).',{optional:mode==='defer',zero:mode==='count'});
     const code=opsText(line.code,100),expiry=opsDate(line.expiry,true);
     requireValue(mode!=='defer'||quantity===null&&!code&&!expiry,'Para guardar sin conteo elimina la cantidad y los datos del lote.');
     requireValue(mode!=='entry'||quantity>0,'La cantidad recibida debe ser mayor que cero.');
@@ -438,9 +440,9 @@ function opsApply(s,action,d,actor){
   const scope=d.scope,category=opsMedicationCategory(d.category);requireValue(['General','Residente'].includes(scope)&&opsMedicationCategories.includes(category),'Selecciona inventario y categoría.');
   const resident=scope==='Residente'?opsRequireText(d.resident,'Selecciona residente.'):'';requireValue(scope==='General'||opsResidents(s).some(r=>r.name===resident)||old?.resident===resident,'Residente no disponible.');
   const name=opsRequireText(d.name,'Escribe el medicamento o insumo.'),unit=opsRequireText(d.unit,'Indica unidad de inventario.',40);
-  requireValue(!/^\d+(?:[.,]\d+)?$/.test(unit)||old?.unit===unit,'Indica una unidad de inventario (tabletas, cápsulas, ml, piezas), no un número.');
+  requireValue(!opsInvalidPhUnit(unit)||old?.unit===unit,'Indica una unidad de inventario (tabletas, cápsulas, ml, piezas), no un número.');
   if(old&&(o.requests||[]).some(x=>x.replacement&&x.status!=='Atendida'&&(x.replacement.ownerId===old.id||x.replacement.recipientId===old.id)))requireValue(old.scope===scope&&old.resident===resident&&old.unit===unit&&old.name===name&&old.strength===opsText(d.strength,100),'Hay una reposición pendiente: no cambies la identidad del medicamento.');
-  if(old&&old.lots?.length)requireValue(old.scope===scope&&old.resident===resident&&(old.unit===unit||/^\d+(?:[.,]\d+)?$/.test(old.unit)&&/^(tabletas?|cápsulas?|ml|piezas?)$/i.test(unit)),'No cambies propietario o unidad de un producto con existencias. Crea su ficha correcta.');
+  if(old&&old.lots?.length)requireValue(old.scope===scope&&old.resident===resident&&(old.unit===unit||opsInvalidPhUnit(old.unit)&&!opsInvalidPhUnit(unit)),'No cambies propietario o unidad de un producto con existencias. Crea su ficha correcta.');
   requireValue(!o.pharmacy.some(p=>p!==old&&!p.archived&&p.scope===scope&&p.resident===resident&&normalized(p.name)===normalized(name)&&normalized(p.strength)===normalized(d.strength)),'Ya existe este producto en el inventario seleccionado.');
   const residentMedication=scope==='Residente'&&category==='Medicamento',administrationMode=residentMedication?(d.administrationMode??old?.regimen?.administrationMode??'Regular'):null;
   requireValue(!residentMedication||['Regular','PRN'].includes(administrationMode),'Selecciona la modalidad de administración.');
@@ -470,6 +472,7 @@ function opsApply(s,action,d,actor){
   }else values.regimen=null;
   // A new plan only changes future agenda entries. Existing administration history is immutable.
   if(opsInventoryRule(values.regimen)||old?.manualAdministration)values.manualAdministration=true;
+  if(old&&opsInvalidPhUnit(old.unit)&&!opsInvalidPhUnit(unit)&&(old.lots||[]).some(l=>!l.voided)){values.manualAdministration=true;values.manualReviewLots=old.lots.filter(l=>!l.voided).map(l=>l.id);}
   if(old){old.history??=[];old.history.push({before:{...old,history:undefined,lots:undefined},at:stamp.createdAt,by:actor.email});Object.assign(old,values);result=old.id}
   else o.pharmacy.push({id,...values,lots:[],...stamp});
  }else if(action==='pharmacyAdministration'){
@@ -490,7 +493,7 @@ function opsApply(s,action,d,actor){
   let inventory='Sin movimiento',stockEventId='';
   if(given){
    if(lot){
-    requireValue(p.unit&&!/^\d+(?:[.,]\d+)?$/.test(String(p.unit).trim())&&!opsManualReview(p)&&opsUsableLot(lot,at)&&quantity<=lot.quantity,'No se puede descontar del lote. Verifica el conteo físico o registra la toma con existencias por conciliar.');
+    requireValue(!opsInvalidPhUnit(p.unit)&&!opsManualReview(p)&&opsUsableLot(lot,at)&&quantity<=lot.quantity,'No se puede descontar del lote. Verifica el conteo físico o registra la toma con existencias por conciliar.');
     lot.quantity=superRound(lot.quantity-quantity);stockEventId=crypto.randomUUID();inventory='Descontado';
     o.stockEvents.push({id:stockEventId,productId:p.id,lotId:lot.id,kind:'Salida',delta:-quantity,quantity,at,reason:'Administración programada confirmada',after:lot.quantity,use:'Consumo de medicamento',administrationId:id,...stamp});
    }else{
@@ -503,10 +506,11 @@ function opsApply(s,action,d,actor){
   const recipient=find(o.pharmacy,d.id),source=find(o.pharmacy,d.sourceId||d.id),r=recipient.regimen;
   const eligible=p=>!p.archived&&p.scope==='Residente'&&opsMedicationCategory(p.category)==='Medicamento'&&opsResidents(s).some(x=>x.name===p.resident);
   requireValue(eligible(recipient)&&eligible(source)&&opsIsPRN(r)&&r.status==='Vigente','Selecciona un tratamiento PRN vigente del residente receptor.');
-  const at=opsAt(d.at),day=at.slice(0,10),qty=opsNumber(d.quantity,'Indica la cantidad efectivamente administrada.');
+  const at=opsAt(d.at),day=at.slice(0,10),qty=opsDoseQuantity(d.quantity,'Indica la cantidad efectivamente administrada.');
   requireValue(qty>0&&(!r.start||day>=r.start)&&(!r.end||day<=r.end),'La toma no corresponde a la vigencia documentada.');
   requireValue(r.dose&&r.route&&r.source&&r.indication&&d.verified===true,'Confirma una toma ya administrada, verificada contra la indicación clínica vigente.');
   const reason=opsRequireText(d.reason,'Documenta el motivo de la toma.',300),reference=opsRequireText(d.reference,'Indica quién verificó la toma y su referencia clínica.',300);
+  requireValue(!opsInvalidPhUnit(source.unit)&&!opsInvalidPhUnit(recipient.unit),'Corrige la unidad de existencias antes de registrar esta salida.');
   const borrowed=source.id!==recipient.id;
   if(borrowed){
    requireValue(source.resident!==recipient.resident&&normalized(source.name)===normalized(recipient.name)&&source.strength&&normalized(source.strength)===normalized(recipient.strength)&&normalized(source.unit)===normalized(recipient.unit),'El medicamento, presentación y unidad documentados deben coincidir exactamente.');
@@ -523,7 +527,7 @@ function opsApply(s,action,d,actor){
   const req=find(o.requests,d.id),rep=req.replacement;requireValue(rep&&req.status!=='Atendida','La reposición ya está completa o no existe.');
   const owner=find(o.pharmacy,rep.ownerId);
   requireValue(!owner.archived&&opsVisiblePharmacy(s,owner,admin)&&owner.scope==='Residente'&&owner.resident===rep.owner&&owner.name===rep.medication&&owner.strength===rep.strength&&owner.unit===rep.unit,'La ficha propietaria cambió; revisa con administración.');
-  const at=opsAt(d.at),qty=opsNumber(d.quantity,'Indica la cantidad real recibida.'),remaining=superRound(rep.quantity-rep.received);
+  const at=opsAt(d.at),qty=opsDoseQuantity(d.quantity,'Indica la cantidad real recibida.'),remaining=superRound(rep.quantity-rep.received);
   requireValue(at>=req.at&&qty>0&&qty<=remaining&&d.verified===true,'Confirma la recepción real de la presentación correspondiente, sin superar lo pendiente ni registrar una fecha anterior al consumo.');
   const reference=opsRequireText(d.reference,'Indica quién entregó y verificó la reposición.',300),expiry=opsDate(d.expiry,true),code=opsText(d.code,100);
   requireValue(expiry&&expiry>=at.slice(0,10),'Registra una caducidad vigente del medicamento recibido.');
@@ -537,10 +541,11 @@ function opsApply(s,action,d,actor){
   rep.received=superRound(rep.received+qty);rep.receipts.push({eventId:id,quantity:qty,at,reference,by:actor.email});req.status=rep.received===rep.quantity?'Atendida':'Pendiente';req.decision='Recibido '+rep.received+' de '+rep.quantity+' '+rep.unit;req.decidedAt=stamp.createdAt;req.decidedBy=actor.email;result=req.id;
  }else if(action==='stock'){
   const p=find(o.pharmacy,d.id);requireValue(!p.archived&&opsVisiblePharmacy(s,p,admin),'Ficha no disponible.');
+  requireValue(!opsInvalidPhUnit(p.unit),'Corrige la unidad de existencias de la ficha antes de registrar un movimiento. El número anterior no se considera un conteo.');
   requireValue(['Entrada por compra','Entrada sin compra','Salida','Conteo físico'].includes(d.kind),'Selecciona tipo de movimiento.');
   requireValue(admin||d.kind!=='Entrada por compra','Solo administración registra compras.');
   requireValue(typeof d.quantity==='number'||typeof d.quantity==='string'&&d.quantity.trim()!=='','Indica una cantidad numérica válida.');
-  const at=opsAt(d.at),quant=opsNumber(d.quantity,'Revisa la cantidad.',{zero:d.kind==='Conteo físico'}),reason=opsRequireText(d.reason,'Indica el motivo del movimiento.',300);
+  const at=opsAt(d.at),quant=opsDoseQuantity(d.quantity,'Revisa la cantidad.',{zero:d.kind==='Conteo físico'}),reason=opsRequireText(d.reason,'Indica el motivo del movimiento.',300);
   requireValue(d.kind==='Conteo físico'||quant>0,'La cantidad debe ser mayor que cero.');
   let lot=d.lotId?find(p.lots||[],d.lotId):null,delta;
   requireValue(!lot||!lot.voided,'Selecciona un lote activo.');

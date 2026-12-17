@@ -29,3 +29,5 @@
 .ops .ops-photo-feedback[hidden]{display:none}
 .ops .ops-photo-feedback button{font-size:.82rem;padding:5px 9px;margin-top:5px}
 .ops .ops-photo-empty{font-size:.85rem}
+
+.ops label[data-reconcile]{display:flex;align-items:flex-start;gap:10px;padding:12px;border:1px solid #e4c77b;background:#fff3d9;border-radius:9px;color:#73530c}.ops label[data-reconcile] input[type=checkbox]{width:20px;height:20px;flex:0 0 20px;margin:1px 0 0;accent-color:#31563f}
