@@ -52,15 +52,25 @@ console.log('PASS PRN fractional own/borrowed consumption, consent verification,
 
 // Exercise the real initial-count dialog builder and its control logic without
 // a live browser, medication records or credentials.
-const stockFields=Object.fromEntries(['kind','lotId','quantity','code','expiry','use'].map(k=>{const label={firstChild:{nodeValue:''},hidden:false};return [k,{value:'',disabled:false,required:false,closest:()=>label}]}));
+const stockFields=Object.fromEntries(['kind','lotId','quantity','expiry','use'].map(k=>{const label={firstChild:{nodeValue:''},hidden:false};return [k,{value:'',disabled:false,required:false,closest:()=>label}]}));
 const stockF={...stockFields,querySelector:()=>null};
 stockF.kind.value='Conteo físico';stockF.quantity.value='0';
 let stockCapture,stockSaves=[];
 const stockVM={console,crypto:require('crypto').webcrypto,ctl:{},admin:()=>false,cur:()=>({stockEvents:[{id:'event',kind:'Conteo físico',quantity:0,after:0}]}),findPh:()=>({id:'legacy',name:'Ficha anterior ficticia',scope:'Residente',resident:'Residente ficticio',category:'Medicamento',unit:'tabletas',lots:[]}),phName:p=>p.name,dialog:(title,html,submit,setup)=>{stockCapture={title,html,submit};setup(stockF)},save:async(action,data,photos,requestId)=>{stockSaves.push({action,data,requestId});return 'event'}};
 vm.createContext(stockVM);vm.runInContext(ui.slice(ui.indexOf('const E='),ui.indexOf('async function api('))+'\n'+ui.slice(ui.indexOf(' function stockForm('),ui.indexOf(' function pharmacyNewForm(')),stockVM);vm.runInContext('stockForm("legacy")',stockVM);
-assert.match(stockCapture.title,/Registrar existencias/);assert.equal(stockF.lotId.disabled,true);assert.equal(stockF.lotId.required,false);assert.equal(stockF.quantity.min,'0');assert.equal(stockF.code.disabled,false);assert.match(stockCapture.html,/Confirma las unidades físicas/);
+assert.match(stockCapture.title,/Registrar existencias/);assert.equal(stockF.lotId.disabled,true);assert.equal(stockF.lotId.required,false);assert.equal(stockF.quantity.min,'0');assert.equal(stockF.expiry.disabled,false);assert.doesNotMatch(stockCapture.html,/name="code"/);assert.match(stockCapture.html,/Confirma las unidades físicas/);
 stockF.kind.value='Entrada sin compra';stockF.kind.onchange();assert.equal(stockF.lotId.disabled,false);assert.equal(stockF.quantity.min,'0.000001');
 stockF.kind.value='Conteo físico';stockF.kind.onchange();
-(async()=>{await stockCapture.submit({quantity:'0',kind:'Conteo físico'});await stockCapture.submit({quantity:'0',kind:'Conteo físico'});assert.equal(stockSaves[0].requestId,stockSaves[1].requestId);assert.match(stockVM.ctl.pharmacyNotice,/Movimiento confirmado/);console.log('PASS actual initial stock form controls and stable submission ID')})().catch(e=>{console.error(e);process.exitCode=1});
+(async()=>{await stockCapture.submit({quantity:'0',kind:'Conteo físico'});await stockCapture.submit({quantity:'0',kind:'Conteo físico'});assert.equal(stockSaves[0].requestId,stockSaves[1].requestId);assert.equal(stockSaves[0].data.code,'');assert.match(stockVM.ctl.pharmacyNotice,/Movimiento confirmado/);
+const oldEntry={id:'old-entry',code:'REF-ANTERIOR',quantity:4,expiry:'2028-01-01'};
+stockVM.findPh=()=>({id:'legacy',name:'Ficha anterior ficticia',scope:'Residente',resident:'Residente ficticio',category:'Medicamento',unit:'tabletas',lots:[oldEntry]});
+stockF.kind.value='Entrada sin compra';stockF.lotId.value='old-entry';vm.runInContext('stockForm("legacy")',stockVM);
+assert.doesNotMatch(stockCapture.html,/name="code"/);assert.match(stockCapture.html,/Cad. 01\/01\/28/);assert.equal(stockF.expiry.readOnly,true);
+await stockCapture.submit({kind:'Entrada sin compra',quantity:'1/2',lotId:'old-entry',expiry:'2028-01-01'});assert.equal(stockSaves.at(-1).data.code,'REF-ANTERIOR');
+stockF.lotId.value='';stockF.lotId.onchange();assert.equal(stockF.expiry.readOnly,false);
+await stockCapture.submit({kind:'Entrada sin compra',quantity:'1/2',lotId:'',expiry:'2028-09-01'});assert.equal(stockSaves.at(-1).data.code,'');
+console.log('PASS initial and existing stock without manual reference input; existing identity preserved, new entry can omit code')})().catch(e=>{console.error(e);process.exitCode=1});
 
 assert.match(ui,/data-fraction-name/);assert.match(ui,/Registrar existencias/);assert.doesNotMatch(ui,/Ejemplo de registro para colaboradores/);
+
+assert.doesNotMatch(ui,/textField\('(?:Número de lote|Lote \(si consta\))/);assert.match(ui,/stockGroupLabel/);
