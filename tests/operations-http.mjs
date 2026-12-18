@@ -367,7 +367,7 @@ console.log('PASS inventory stationery, evidence creation and edits, protected s
   assert.equal((await save(email,'pantryNotify',{id,quantity:3})).status,400);
   const state=await view(email);assert.deepEqual(state.pantry,[]);assert(!state.requests.some(x=>x.pantryId===id));
  }
- assert.equal((await save(owner,'decision',{id:n.id,status:'Atendida',note:'Revisado'})).status,200);
+ assert.equal((await save(owner,'decision',{id:n.id,status:'Rechazada',note:'Revisado'})).status,200);
  const zero=await save(manager,'pantrySave',{id,quantity:0,minimum:2,at:now});assert.equal(zero.status,200);assert.equal((await zero.json()).state.pantry.find(x=>x.id===id).status,'Agotado');
  const empty=await save(manager,'pantryNotify',{id,quantity:5});assert.equal(empty.status,200);const e=await empty.json();assert.equal(e.state.requests.find(x=>x.id===e.id).type,'Agotado');assert.equal(e.state.requests.find(x=>x.id===e.id).depletionRecorded,false);
  const s=JSON.parse(row.body);assert.equal(JSON.stringify({records:s.records,superProducts:s.superProducts,superPurchases:s.superPurchases,superDepletions:s.superDepletions,shoppingLists:s.shoppingLists}),safeBefore);
