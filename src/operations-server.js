@@ -201,7 +201,7 @@ const opsRequestOpen=r=>['Pendiente','Pospuesta','Aprobada'].includes(r.status);
 // a new replenishment request. Do not guess whether an unrelated purchase
 // satisfied a request or automatically add any stock.
 function opsRequestAwaitingPurchase(s,r){
- if(!opsRequestOpen(r))return false;
+ if(!opsRequestOpen(r)||r.pantryReceipt)return false;
  if(!r.listId||r.status!=='Aprobada')return true;
  const list=(s.shoppingLists||[]).find(l=>l.id===r.listId&&!l.template);
  const item=list?.items?.find(i=>i.unit===r.unit&&(r.productId?i.productId===r.productId||!i.productId&&normalized(i.name)===normalized(r.product):normalized(i.name)===normalized(r.product)));
@@ -221,6 +221,49 @@ function opsPantryPending(s,p,key='pantry'){
  const link=opsPantryLink(s,p,key);
  return (s.operations?.requests||[]).find(r=>r.category===(key==='cleaning'?'Limpieza':'Alimentos')&&['Solicitud','Por agotarse','Agotado'].includes(r.type)&&opsRequestAwaitingPurchase(s,r)&&(r.pantryId===p.id||link&&r.productId===link.id||(!r.productId&&r.unit===p.unit&&normalized(r.product)===normalized(link?.name||p.name))));
 }
+
+function opsAutoPantryNotice(s,p,key,previous,actor,stamp){
+ const type=opsPantryStatus(p);
+ if(type==='Disponible'){delete p.replenishmentEpisode;return}
+ const pending=opsPantryPending(s,p,key);
+ if(pending){
+  if(pending.status==='Pendiente'&&pending.type==='Por agotarse'&&type==='Agotado'){pending.type=type;pending.note=(pending.note||'')+' · Conteo actualizado: agotado.'}
+  p.replenishmentEpisode=type;return
+ }
+ if(p.replenishmentEpisode===type||p.replenishmentEpisode==='Agotado')return;
+ const closed=(s.operations?.requests||[]).some(r=>r.pantryId===p.id&&['Rechazada','Cancelada'].includes(r.status)&&r.at>=(previous?.at||p.at)&&r.type===type);
+ if(closed&&previous&&opsPantryStatus(previous)===type){p.replenishmentEpisode=type;return}
+ const link=opsPantryLink(s,p,key),id=crypto.randomUUID(),quantity=p.minimum>p.quantity?superRound(p.minimum-p.quantity):null;
+ s.operations.requests.push({id,pantryId:p.id,type,category:key==='cleaning'?'Limpieza':'Alimentos',product:link?.name||p.name,productId:link?.id||'',pharmacyId:'',quantity,unit:p.unit,at:p.at,reason:'Reposición automática de '+(key==='cleaning'?'limpieza':'despensa'),note:'Conteo físico: '+p.quantity+' '+p.unit+'; mínimo: '+p.minimum+' '+p.unit+'. '+(quantity==null?'Cantidad de compra por definir.':'Cantidad mínima para reponer.'),status:'Pendiente',autoReplenishment:true,...stamp});
+ p.replenishmentEpisode=type;
+ s.operations.audit.push({id:crypto.randomUUID(),requestId:'auto-'+id,action:'pantryNotify',result:id,actor,at:stamp.createdAt});
+}
+// Only an explicitly linked acquisition can change stock; newer counts and receipts take precedence.
+function opsLinkPantryPurchase(s,buy,actor){
+ if(!buy?.listId||!buy.itemId||buy.voided||buy.inventoryReceipt)return;
+ const o=s.operations;if(!o)return;
+ const list=s.shoppingLists.find(l=>l.id===buy.listId&&!l.template),item=list?.items?.find(i=>i.id===buy.itemId),product=s.superProducts.find(p=>p.id===buy.productId);
+ if(!item||!product)return;
+ const category=product.category===superCategories[0]?'Alimentos':opsCleaningCategories.includes(product.category)?'Limpieza':'';
+ if(!category)return;const key=category==='Alimentos'?'pantry':'cleaning';
+ const matched=(o.requests||[]).filter(r=>r.status==='Aprobada'&&r.listId===list.id&&r.category===category&&r.unit===product.unit&&(r.productId?r.productId===product.id:normalized(r.product)===normalized(product.name)));
+ if(matched.length!==1)return;
+ const r=matched[0];if(r.pantryReceipt)return;
+ const candidates=(o[key]||[]).filter(p=>!p.archived&&p.unit===product.unit&&(r.pantryId?p.id===r.pantryId:opsPantryLink(s,p,key)?.id===product.id));
+ if(candidates.length!==1)return;
+ const p=candidates[0];if(!p.at||!Number.isFinite(p.quantity))return;
+ const at=new Date().toISOString(),before=p.quantity,apply=buy.at>p.at,a={id:'purchase-'+buy.id,email:actor,role:'Administración'};
+ if(apply){
+  (p.history??=[]).push({quantity:p.quantity,minimum:p.minimum,at:p.at,note:p.note,by:p.updatedBy,recordedAt:p.updatedAt});
+  p.quantity=superRound(p.quantity+buy.quantity);p.at=buy.at;p.updatedAt=at;p.updatedBy=actor;p.lastReceiptAt=at;
+  p.note='Entrada ligada a compra '+buy.id+' · '+buy.quantity+' '+p.unit+'. Saldo calculado, confirmar mediante conteo físico.';
+  delete p.replenishmentEpisode;
+ }
+ const receipt={purchaseId:buy.id,pantryId:p.id,inventory:key==='pantry'?'Despensa':'Limpieza',mode:apply?'entrada':'total',quantity:apply?buy.quantity:p.quantity,purchasedQuantity:buy.quantity,unit:p.unit,before,after:p.quantity,at,actor:a,note:apply?'Entrada por compra vinculada':'Conteo físico igual o posterior; no se vuelve a sumar.'};
+ buy.inventoryReceipt=receipt;r.pantryReceipt=receipt;r.pantryId=p.id;
+ (o.audit??=[]).push({id:crypto.randomUUID(),requestId:'purchase-receipt-'+buy.id,action:'pantryReceipt',result:r.id,actor:a,at});
+}
+
 // Approvals are separate from acquisition and physical inventory. Historical
 // pantryReceipt metadata remains readable; it is never re-applied.
 function opsPantryView(s,p,actor,key='pantry'){
@@ -281,8 +324,10 @@ function opsApply(s,action,d,actor){
   requireValue(unit!=='pza'||Number.isInteger(quantity)&&Number.isInteger(minimum),'Para piezas, indica números enteros.');
   requireValue(!old||at>=old.at,'El conteo no puede ser anterior al último registro.');
   const note=opsText(d.note),values={name,unit,productId:link?.id||old?.productId||'',quantity,minimum,at,note,updatedAt:stamp.createdAt,updatedBy:actor.email};
+  const previous=old?{...old}:null;
   if(old){(old.history??=[]).push({quantity:old.quantity,minimum:old.minimum,at:old.at,note:old.note,by:old.updatedBy,recordedAt:old.updatedAt});Object.assign(old,values);result=old.id}
   else (o[key]??=[]).push({id,...values,history:[],...stamp});
+  opsAutoPantryNotice(s,(o[key]||[]).find(p=>p.id===result),key,previous,actor,stamp);
  }else if(action==='pantryNotify'){
   requireValue(full||kitchen,'Acceso restringido a avisos de inventario.');
   const key=opsInventoryKey(d.inventory),p=find(o[key]||[],d.id),existing=opsPantryPending(s,p,key);
@@ -322,6 +367,7 @@ function opsApply(s,action,d,actor){
   requireValue(!ph||quantity==null||Number.isFinite(quantity),'Revisa cantidad.');
   if(p&&d.type==='Desperdicio')requireValue(quantity>0,'Indica cuánto se desperdició.');
   const reason=opsText(d.reason,300);if(d.type==='Desperdicio')requireValue(reason,'Indica motivo del desperdicio.');
+  if(['Alimentos','Limpieza'].includes(d.category)&&['Solicitud','Por agotarse','Agotado'].includes(d.type))requireValue(!o.requests.some(r=>r.category===d.category&&r.unit===unit&&opsRequestAwaitingPurchase(s,r)&&(p&&r.productId===p.id||normalized(r.product)===normalized(product))),'Ya existe una solicitud abierta para este producto.');
   const r={id,type:d.type,category:d.category,product,productId:p?.id||'',pharmacyId:ph?.id||'',quantity,unit,at,reason,note:opsText(d.note),status:'Pendiente',...stamp};
   // A confirmed depletion contributes to the shopping module only if a valid open acquisition exists.
   if(d.type==='Agotado'&&p){
@@ -351,7 +397,7 @@ function opsApply(s,action,d,actor){
   result=r.id;
  }else if(action==='approvedList'){
   requireValue(admin,'Solo administración crea las listas de compras.');
-  const eligible=o.requests.filter(r=>r.status==='Aprobada'&&!r.listId&&!opsIsPharmacy(r)&&r.type!=='Desperdicio');
+  const eligible=o.requests.filter(r=>r.status==='Aprobada'&&!r.listId&&!r.pantryReceipt&&!opsIsPharmacy(r)&&r.type!=='Desperdicio');
   requireValue(eligible.length,'No hay solicitudes de supermercado aprobadas sin lista.');
   const planned=opsDate(d.date),items=[];
   for(const r of eligible){const current=(s.superProducts||[]).find(p=>p.id===r.productId)|| (s.superProducts||[]).find(p=>normalized(p.name)===normalized(r.product)&&p.unit===r.unit);

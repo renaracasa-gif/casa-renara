@@ -228,7 +228,9 @@ function superAction(s,action,d,actor){
  }
  if(action==='superListToggle'){const l=find(work.shoppingLists,d.id);requireValue(!l.template,'Usa la plantilla para crear una lista.');const i=find(l.items,d.itemId);i.bought=!!d.bought;result=l.id}
  for(const p of work.superProducts)requireValue(!superCycles(work,p.id).invalid.length,'El cambio dejaría un agotamiento sin adquisiciones previas o sin duración positiva. Corrige primero el registro de agotamiento.');
- Object.assign(s,work);return result;
+ Object.assign(s,work);
+ if(action==='superPurchaseSave'&&!d.id&&typeof opsLinkPantryPurchase==='function')opsLinkPantryPurchase(s,s.superPurchases.find(p=>p.id===result),actor);
+ return result;
 }
 
 // User-provided historical shopping observations; never create financial movements.
